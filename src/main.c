@@ -131,6 +131,24 @@ struct pollfd* pollpool_append(PollPool* pp, int fd, int flags)
     return result;
 }
 
+const char *__packet_to_str[] = {
+    [PACKET_LOGIN] = "login packet",
+    [PACKET_GREETING] = "greeting packet",
+    [PACKET_ESTABNEWC] = "establish new connection packet",
+    [PACKET_CCLOSE] = "close packet",
+    [PACKET_CREAD] = "read packet",
+    [PACKET_CWRITE] = "write packet",
+    [PACKET_BYE] = "bye packet",
+};
+
+const char* packet_to_str(int id)
+{
+    if (id > PACKET_BYE || id < PACKET_LOGIN)
+        return "unknown packet";
+
+    return __packet_to_str[id];
+}
+
 void pollpool_delete_fd(PollPool* pp, int fd)
 {
     for (size_t i = 0; i < pp->count; ++i) {
@@ -142,6 +160,30 @@ void pollpool_delete_fd(PollPool* pp, int fd)
             return;
         }
     }
+}
+
+void print_packet(const ProtoPacket* p)
+{
+    switch (p->id) {
+        case PACKET_CWRITE:
+            printf("    cid: %d\n", p->as_closep.cid);
+            printf("    size: %d\n", p->as_writep.nb);
+            printf("    bytes:\n");
+            for (int j = 0; j < p->as_writep.nb / 32; ++j) {
+                printf("      ");
+                for (int i = 0; i < 32; ++i)
+                    printf("%.2hhx ", p->as_writep.bytes[j*32 + i]);
+                printf("\n");
+            }
+            break;
+        case PACKET_ESTABNEWC:
+        case PACKET_CCLOSE:
+        case PACKET_CREAD:
+            printf("    cid: %d\n", p->as_closep.cid);
+        default: break;
+    }
+
+    printf("\n");
 }
 
 typedef struct {
@@ -429,6 +471,10 @@ void send_packet(int sock, ProtoPID id, ...)
     va_end(va);
     packet.id = id;
     send(sock, &packet, get_packet_size(&packet), 0);
+
+    printf("Sended %s (%d)\n", packet_to_str(packet.id), packet.id);
+
+    print_packet(&packet);
 }
 
 char* shift(int *argc, char*** argv)
@@ -485,6 +531,10 @@ int queue_pop(FdQueue* fdq)
 
 PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
 {
+    printf("Received %s (%d)\n", packet_to_str(p->id), p->id);
+
+    print_packet(p);
+
     switch (p->id) {
         case PACKET_ESTABNEWC:
             if (ctx->typ == CONNTYPE_LOCALSERVER) {
@@ -622,6 +672,7 @@ connlosed:
                     currentpoll->revents = 0;
                     do {
                         if (packet_reader_read_packet(psock, &pr, &packet)) goto connlosed;
+                        printf("%s (%d)\n", packet_to_str(packet.id), packet.id);
                         int phe = packet_handler(&packet, &pctx);
                         assert(phe != PACKET_HANDLER_BYE_RECEIVED
                                 && phe != PACKET_HANDLER_ERR_INCORRECT_PACKET_ID);
