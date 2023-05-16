@@ -98,7 +98,6 @@ size_t get_packet_size(ProtoPacket* packet)
 typedef struct {
     int fd;
     bool connecting;
-    struct pollfd* pfd;
 } Connection;
 
 typedef struct {
@@ -150,6 +149,16 @@ const char* packet_to_str(int id)
     return __packet_to_str[id];
 }
 #endif
+
+struct pollfd* pollpool_get_pfd_by_fd(PollPool* pp, int fd)
+{
+    for (size_t i = 0; i < pp->count; ++i) {
+        if (pp->pfds[i].fd == fd)
+            return &pp->pfds[i];
+    }
+
+    return NULL;
+}
 
 void pollpool_delete_fd(PollPool* pp, int fd)
 {
@@ -290,11 +299,9 @@ int connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
 
     fcntl(fd, F_SETFL, 0);
 
-    struct pollfd* pfd = NULL;
-    if (pp) pfd = pollpool_append(pp, fd, async ? POLLOUT : POLLIN);
+    if (pp) pollpool_append(pp, fd, async ? POLLOUT : POLLIN);
     cp->cs[idx] = (Connection) {
         .fd = fd,
-        .pfd = pfd,
         .connecting = async
     };
 
@@ -355,11 +362,9 @@ void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid)
 
     cp->bitmap[FASTDIV64(cid)] |= 1<<FASTMOD64(cid);
 
-    struct pollfd* pfd = NULL;
-    if (pp) pfd = pollpool_append(pp, fd, POLLIN);
+    if (pp) pollpool_append(pp, fd, POLLIN);
     cp->cs[cid] = (Connection) {
         .fd = fd,
-        .pfd = pfd,
         .connecting = false
     };
     cp->count++;
@@ -580,7 +585,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 Connection* cn = connpool_get_conn_by_cid(ctx->cp, p->as_readp.cid);
                 if (!cn) break;
 
-                cn->pfd->events = POLLIN;
+                pollpool_get_pfd_by_fd(ctx->pp, cn->fd)->events = POLLIN;
             } break;
         case PACKET_CWRITE:
             {
@@ -588,7 +593,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 if (!cn) break;
 
                 send(cn->fd, p->as_writep.bytes, p->as_writep.nb, 0);
-                cn->pfd->events = POLLOUT;
+                pollpool_get_pfd_by_fd(ctx->pp, cn->fd)->events = POLLOUT;
             } break;
 
         case PACKET_BYE:
