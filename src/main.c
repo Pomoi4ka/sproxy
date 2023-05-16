@@ -15,6 +15,7 @@
 #include <stdarg.h>
 
 #include "macros.h"
+#include <stddef.h>
 
 #define PASSWD_LEN 9
 #define PACKET_REAEDER_BUFFER_SIZE (64<<10)
@@ -524,7 +525,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 Connection* cn = connpool_get_conn_by_cid(ctx->cp, p->as_readp.cid);
                 if (!cn) break;
 
-                write(cn->fd, p->as_writep.bytes, p->as_writep.nb);
+                send(cn->fd, p->as_writep.bytes, p->as_writep.nb, 0);
                 cn->pfd->events = POLLOUT;
             } break;
 
@@ -627,7 +628,7 @@ connlosed:
                     } while (packet_reader_is_avail(&pr));
                 } else if (currentpoll->revents & POLLIN) {
                     char data[sizeof(((ProtoCWritePacket*)0)->bytes)];
-                    int nb = read(currentpoll->fd, data, sizeof(data));
+                    int nb = recv(currentpoll->fd, data, sizeof(data), 0);
                     uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                     if (cid == UINT32_MAX || nb < 0) {
                         close(currentpoll->fd);
@@ -738,7 +739,7 @@ init_bind_err:
                         } while (packet_reader_is_avail(&pr));
                     } else if (currentpoll->revents & POLLIN) {
                         char data[sizeof(((ProtoCWritePacket*)0)->bytes)];
-                        int nb = read(currentpoll->fd, data, sizeof(data));
+                        int nb = recv(currentpoll->fd, data, sizeof(data), 0);
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                         if (cid == UINT32_MAX || nb < 0) {
                             close(currentpoll->fd);
