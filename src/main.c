@@ -131,6 +131,7 @@ struct pollfd* pollpool_append(PollPool* pp, int fd, int flags)
     return result;
 }
 
+#ifdef DEBUG
 const char *__packet_to_str[] = {
     [PACKET_LOGIN] = "login packet",
     [PACKET_GREETING] = "greeting packet",
@@ -148,6 +149,7 @@ const char* packet_to_str(int id)
 
     return __packet_to_str[id];
 }
+#endif
 
 void pollpool_delete_fd(PollPool* pp, int fd)
 {
@@ -162,6 +164,7 @@ void pollpool_delete_fd(PollPool* pp, int fd)
     }
 }
 
+#ifdef DEBUG
 void print_packet(const ProtoPacket* p)
 {
     switch (p->id) {
@@ -185,6 +188,7 @@ void print_packet(const ProtoPacket* p)
 
     printf("\n");
 }
+#endif
 
 typedef struct {
     char buffer[PACKET_REAEDER_BUFFER_SIZE];
@@ -265,7 +269,7 @@ int connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
     if (cp->count >= cp->capacity) {
         cp->capacity += 128;
         cp->cs = realloc(cp->cs,
-                cp->capacity);
+                cp->capacity*sizeof(*cp->cs));
         cp->bitmap = realloc(cp->bitmap,
                 FASTDIV8(cp->capacity));
     }
@@ -301,7 +305,7 @@ int connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
 
 Connection* connpool_get_conn_by_cid(ConnectionPool *cp, uint32_t cid)
 {
-     if (!cp->bitmap || !(cp->bitmap[FASTDIV64(cid)] >> FASTMOD64(cid))) {
+     if (!cp->bitmap || !(cp->bitmap[FASTDIV64(cid)] >> FASTMOD64(cid) & 1)) {
         return NULL;
     }
 
@@ -311,7 +315,7 @@ Connection* connpool_get_conn_by_cid(ConnectionPool *cp, uint32_t cid)
 uint32_t connpool_get_cid_by_fd(ConnectionPool* cp, int fd)
 {
     for (size_t i = 0, n = 0; i < cp->count; ++i, n++) {
-        while (!(cp->bitmap[FASTDIV64(n)] >> FASTMOD64(n)))
+        while (!(cp->bitmap[FASTDIV64(n)] >> FASTMOD64(n) & 1))
             ++n;
         if (cp->cs[n].fd == fd)
             return n;
@@ -341,10 +345,10 @@ void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid)
         pollpool_delete_fd(pp, fd);
     }
 
-    if (cp->capacity < (cid + 1)*sizeof(*cp->cs)) {
-        cp->capacity += (cid + 1)*sizeof(*cp->cs) - cp->capacity;
+    while (cp->capacity < (cid + 1)) {
+        cp->capacity += 128;
         cp->cs = realloc(cp->cs,
-                cp->capacity);
+                cp->capacity*sizeof(*cp->cs));
         cp->bitmap = realloc(cp->bitmap,
                 FASTDIV8(cp->capacity));
     }
@@ -476,9 +480,11 @@ void send_packet(int sock, ProtoPID id, ...)
     packet.id = id;
     send(sock, &packet, get_packet_size(&packet), 0);
 
+#ifdef DEBUG
     printf("Sended %s (%d)\n", packet_to_str(packet.id), packet.id);
 
     print_packet(&packet);
+#endif
 }
 
 char* shift(int *argc, char*** argv)
@@ -535,9 +541,11 @@ int queue_pop(FdQueue* fdq)
 
 PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
 {
+#ifdef DEBUG
     printf("Received %s (%d)\n", packet_to_str(p->id), p->id);
 
     print_packet(p);
+#endif
 
     switch (p->id) {
         case PACKET_ESTABNEWC:
@@ -732,7 +740,7 @@ connlosed:
             int essockl = socket(AF_INET, SOCK_STREAM, 0);
             if (init_sock(essockl, 0, serport, INIT_SOCK_BIND) < 0) {
 init_bind_err:
-                fprintf(stderr, "%s: ERR: could not bind: %s\n.",
+                fprintf(stderr, "%s: ERR: could not bind: %s.\n",
                         progname, strerror(errno));
                 exit(1);
             }
@@ -796,8 +804,10 @@ init_bind_err:
                         int nb = recv(currentpoll->fd, data, sizeof(data), 0);
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                         if (cid == UINT32_MAX || nb < 0) {
-                            close(currentpoll->fd);
                             pollpool_delete_fd(&pp, currentpoll->fd);
+                            if (cid != UINT32_MAX) 
+                                connpool_delete_cn(&cp, cid);
+                            else close(currentpoll->fd);
                         } else if (!nb) {
                             send_packet(essock, PACKET_CCLOSE, cid);
                             connpool_delete_cn(&cp, cid);
