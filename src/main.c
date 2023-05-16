@@ -253,8 +253,8 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
         if (pp->id == PACKET_CWRITE ?
                 packet_off >= dataoff ?
                     dataoff + pp->as_writep.nb <= packet_off :
-                    expected <= packet_off :
-                expected <= packet_off)
+                    expected <= n :
+                expected <= n)
             break;
     }
 
