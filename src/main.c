@@ -56,7 +56,7 @@ typedef struct {
     ProtoPID pid;
     uint32_t cid;
     uint16_t nb;
-    char bytes[1024];
+    char bytes[16384];
 } ProtoCWritePacket;
 
 typedef union {
