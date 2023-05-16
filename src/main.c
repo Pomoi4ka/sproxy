@@ -56,7 +56,7 @@ typedef struct {
     ProtoPID pid;
     uint32_t cid;
     uint16_t nb;
-    char bytes[1024];
+    char bytes[16384];
 } ProtoCWritePacket;
 
 typedef union {
@@ -84,7 +84,7 @@ size_t get_packet_size(ProtoPacket* packet)
         ProtoCWritePacket *pcwp = &packet->as_writep;
 
         if (pcwp->nb)
-            return sizeof(*pcwp) - sizeof(pcwp->bytes) + pcwp->nb; // runtime size needed for packet_reader_read_packet implementaion
+            return offsetof(ProtoCWritePacket, bytes) + pcwp->nb; // runtime size needed for packet_reader_read_packet implementaion
         else
             return sizeof(*pcwp);
     }
@@ -98,7 +98,6 @@ size_t get_packet_size(ProtoPacket* packet)
 typedef struct {
     int fd;
     bool connecting;
-    struct pollfd* pfd;
 } Connection;
 
 typedef struct {
@@ -131,6 +130,36 @@ struct pollfd* pollpool_append(PollPool* pp, int fd, int flags)
     return result;
 }
 
+#ifdef DEBUG
+const char *__packet_to_str[] = {
+    [PACKET_LOGIN] = "login packet",
+    [PACKET_GREETING] = "greeting packet",
+    [PACKET_ESTABNEWC] = "establish new connection packet",
+    [PACKET_CCLOSE] = "close packet",
+    [PACKET_CREAD] = "read packet",
+    [PACKET_CWRITE] = "write packet",
+    [PACKET_BYE] = "bye packet",
+};
+
+const char* packet_to_str(int id)
+{
+    if (id > PACKET_BYE || id < PACKET_LOGIN)
+        return "unknown packet";
+
+    return __packet_to_str[id];
+}
+#endif
+
+struct pollfd* pollpool_get_pfd_by_fd(PollPool* pp, int fd)
+{
+    for (size_t i = 0; i < pp->count; ++i) {
+        if (pp->pfds[i].fd == fd)
+            return &pp->pfds[i];
+    }
+
+    return NULL;
+}
+
 void pollpool_delete_fd(PollPool* pp, int fd)
 {
     for (size_t i = 0; i < pp->count; ++i) {
@@ -143,6 +172,32 @@ void pollpool_delete_fd(PollPool* pp, int fd)
         }
     }
 }
+
+#ifdef DEBUG
+void print_packet(const ProtoPacket* p)
+{
+    switch (p->id) {
+        case PACKET_CWRITE:
+            printf("    cid: %d\n", p->as_closep.cid);
+            printf("    size: %d\n", p->as_writep.nb);
+            printf("    bytes:\n");
+            for (int j = 0; j < p->as_writep.nb / 32; ++j) {
+                printf("      ");
+                for (int i = 0; i < 32; ++i)
+                    printf("%.2hhx ", p->as_writep.bytes[j*32 + i]);
+                printf("\n");
+            }
+            break;
+        case PACKET_ESTABNEWC:
+        case PACKET_CCLOSE:
+        case PACKET_CREAD:
+            printf("    cid: %d\n", p->as_closep.cid);
+        default: break;
+    }
+
+    printf("\n");
+}
+#endif
 
 typedef struct {
     char buffer[PACKET_REAEDER_BUFFER_SIZE];
@@ -175,12 +230,12 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
         }
 
         size_t n;
-        size_t dataoff = offsetof(ProtoCWritePacket, bytes);
+        const size_t dataoff = offsetof(ProtoCWritePacket, bytes);
         size_t expected;
         if (pp->id == PACKET_CWRITE)
             expected = dataoff - packet_off
                 + (packet_off >= dataoff ? pp->as_writep.nb :
-                        sizeof(pp->as_writep.bytes));
+                        0);
         else expected = get_packet_size(pp) - packet_off;
         size_t avail = pr->buffer_size > pr->data_off ?
             pr->buffer_size - pr->data_off :
@@ -190,13 +245,17 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
                 expected,
                 avail,
                 n);
-        packet_off += n;
         pr->data_off += n;
-        if (expected < n) continue;
+        packet_off += n;
         if (pr->data_off == sizeof(pr->buffer))
             pr->data_off = 0;
 
-        break;
+        if (pp->id == PACKET_CWRITE ?
+                packet_off >= dataoff ?
+                    dataoff + pp->as_writep.nb <= packet_off :
+                    expected <= n :
+                expected <= n)
+            break;
     }
 
     return 0;
@@ -219,7 +278,7 @@ int connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
     if (cp->count >= cp->capacity) {
         cp->capacity += 128;
         cp->cs = realloc(cp->cs,
-                cp->capacity);
+                cp->capacity*sizeof(*cp->cs));
         cp->bitmap = realloc(cp->bitmap,
                 FASTDIV8(cp->capacity));
     }
@@ -240,11 +299,9 @@ int connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
 
     fcntl(fd, F_SETFL, 0);
 
-    struct pollfd* pfd = NULL;
-    if (pp) pfd = pollpool_append(pp, fd, async ? POLLOUT : POLLIN);
+    if (pp) pollpool_append(pp, fd, async ? POLLOUT : POLLIN);
     cp->cs[idx] = (Connection) {
         .fd = fd,
-        .pfd = pfd,
         .connecting = async
     };
 
@@ -255,7 +312,7 @@ int connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
 
 Connection* connpool_get_conn_by_cid(ConnectionPool *cp, uint32_t cid)
 {
-     if (!cp->bitmap || !(cp->bitmap[FASTDIV64(cid)] >> FASTMOD64(cid))) {
+     if (!cp->bitmap || !(cp->bitmap[FASTDIV64(cid)] >> FASTMOD64(cid) & 1)) {
         return NULL;
     }
 
@@ -265,7 +322,7 @@ Connection* connpool_get_conn_by_cid(ConnectionPool *cp, uint32_t cid)
 uint32_t connpool_get_cid_by_fd(ConnectionPool* cp, int fd)
 {
     for (size_t i = 0, n = 0; i < cp->count; ++i, n++) {
-        while (!(cp->bitmap[FASTDIV64(n)] >> FASTMOD64(n)))
+        while (!(cp->bitmap[FASTDIV64(n)] >> FASTMOD64(n) & 1))
             ++n;
         if (cp->cs[n].fd == fd)
             return n;
@@ -295,21 +352,19 @@ void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid)
         pollpool_delete_fd(pp, fd);
     }
 
-    if (cp->capacity < (cid + 1)*sizeof(*cp->cs)) {
-        cp->capacity += (cid + 1)*sizeof(*cp->cs) - cp->capacity;
+    while (cp->capacity < (cid + 1)) {
+        cp->capacity += 128;
         cp->cs = realloc(cp->cs,
-                cp->capacity);
+                cp->capacity*sizeof(*cp->cs));
         cp->bitmap = realloc(cp->bitmap,
                 FASTDIV8(cp->capacity));
     }
 
     cp->bitmap[FASTDIV64(cid)] |= 1<<FASTMOD64(cid);
 
-    struct pollfd* pfd = NULL;
-    if (pp) pfd = pollpool_append(pp, fd, POLLIN);
+    if (pp) pollpool_append(pp, fd, POLLIN);
     cp->cs[cid] = (Connection) {
         .fd = fd,
-        .pfd = pfd,
         .connecting = false
     };
     cp->count++;
@@ -429,6 +484,12 @@ void send_packet(int sock, ProtoPID id, ...)
     va_end(va);
     packet.id = id;
     send(sock, &packet, get_packet_size(&packet), 0);
+
+#ifdef DEBUG
+    printf("Sended %s (%d)\n", packet_to_str(packet.id), packet.id);
+
+    print_packet(&packet);
+#endif
 }
 
 char* shift(int *argc, char*** argv)
@@ -485,6 +546,12 @@ int queue_pop(FdQueue* fdq)
 
 PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
 {
+#ifdef DEBUG
+    printf("Received %s (%d)\n", packet_to_str(p->id), p->id);
+
+    print_packet(p);
+#endif
+
     switch (p->id) {
         case PACKET_ESTABNEWC:
             if (ctx->typ == CONNTYPE_LOCALSERVER) {
@@ -518,7 +585,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 Connection* cn = connpool_get_conn_by_cid(ctx->cp, p->as_readp.cid);
                 if (!cn) break;
 
-                cn->pfd->events = POLLIN;
+                pollpool_get_pfd_by_fd(ctx->pp, cn->fd)->events = POLLIN;
             } break;
         case PACKET_CWRITE:
             {
@@ -526,7 +593,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 if (!cn) break;
 
                 send(cn->fd, p->as_writep.bytes, p->as_writep.nb, 0);
-                cn->pfd->events = POLLOUT;
+                pollpool_get_pfd_by_fd(ctx->pp, cn->fd)->events = POLLOUT;
             } break;
 
         case PACKET_BYE:
@@ -678,7 +745,7 @@ connlosed:
             int essockl = socket(AF_INET, SOCK_STREAM, 0);
             if (init_sock(essockl, 0, serport, INIT_SOCK_BIND) < 0) {
 init_bind_err:
-                fprintf(stderr, "%s: ERR: could not bind: %s\n.",
+                fprintf(stderr, "%s: ERR: could not bind: %s.\n",
                         progname, strerror(errno));
                 exit(1);
             }
@@ -742,8 +809,10 @@ init_bind_err:
                         int nb = recv(currentpoll->fd, data, sizeof(data), 0);
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                         if (cid == UINT32_MAX || nb < 0) {
-                            close(currentpoll->fd);
                             pollpool_delete_fd(&pp, currentpoll->fd);
+                            if (cid != UINT32_MAX) 
+                                connpool_delete_cn(&cp, cid);
+                            else close(currentpoll->fd);
                         } else if (!nb) {
                             send_packet(essock, PACKET_CCLOSE, cid);
                             connpool_delete_cn(&cp, cid);
