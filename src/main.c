@@ -84,7 +84,7 @@ size_t get_packet_size(ProtoPacket* packet)
         ProtoCWritePacket *pcwp = &packet->as_writep;
 
         if (pcwp->nb)
-            return sizeof(*pcwp) - sizeof(pcwp->bytes) + pcwp->nb; // runtime size needed for packet_reader_read_packet implementaion
+            return offsetof(ProtoCWritePacket, bytes) + pcwp->nb; // runtime size needed for packet_reader_read_packet implementaion
         else
             return sizeof(*pcwp);
     }
@@ -217,12 +217,12 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
         }
 
         size_t n;
-        size_t dataoff = offsetof(ProtoCWritePacket, bytes);
+        const size_t dataoff = offsetof(ProtoCWritePacket, bytes);
         size_t expected;
         if (pp->id == PACKET_CWRITE)
             expected = dataoff - packet_off
                 + (packet_off >= dataoff ? pp->as_writep.nb :
-                        sizeof(pp->as_writep.bytes));
+                        0);
         else expected = get_packet_size(pp) - packet_off;
         size_t avail = pr->buffer_size > pr->data_off ?
             pr->buffer_size - pr->data_off :
@@ -232,13 +232,17 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
                 expected,
                 avail,
                 n);
-        packet_off += n;
         pr->data_off += n;
-        if (expected < n) continue;
+        packet_off += n;
         if (pr->data_off == sizeof(pr->buffer))
             pr->data_off = 0;
 
-        break;
+        if (pp->id == PACKET_CWRITE ?
+                packet_off >= dataoff ?
+                    dataoff + pp->as_writep.nb <= packet_off :
+                    expected <= packet_off :
+                expected <= packet_off)
+            break;
     }
 
     return 0;
@@ -672,7 +676,6 @@ connlosed:
                     currentpoll->revents = 0;
                     do {
                         if (packet_reader_read_packet(psock, &pr, &packet)) goto connlosed;
-                        printf("%s (%d)\n", packet_to_str(packet.id), packet.id);
                         int phe = packet_handler(&packet, &pctx);
                         assert(phe != PACKET_HANDLER_BYE_RECEIVED
                                 && phe != PACKET_HANDLER_ERR_INCORRECT_PACKET_ID);
