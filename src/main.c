@@ -1,6 +1,8 @@
 #include <stdio.h>
 #include <sys/socket.h>
 #include <arpa/inet.h>
+#include <netinet/in.h>
+#include <netinet/tcp.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
@@ -396,10 +398,13 @@ enum {
 int init_sock(int s, uint32_t addr, uint16_t port, int mode)
 {
     int opt = 1;
-    setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
-    setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    setsockopt(s, SOL_TCP, TCP_NODELAY, &opt, sizeof(opt));
 
     if (mode == INIT_SOCK_BIND) {
+        setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
+        setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
         struct sockaddr_in sain = {
             .sin_addr.s_addr = (in_addr_t) 0,
             .sin_port = htons(port),
