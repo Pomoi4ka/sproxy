@@ -22,6 +22,12 @@
 #define PASSWD_LEN 9
 #define PACKET_REAEDER_BUFFER_SIZE (64<<10)
 
+#ifndef PACKED
+#define PACKED(x) x __attribute__((__packed__))
+#else
+#define PACKED(x) x
+#endif
+
 #define QUEUE_SIZE 10
 
 #ifndef LOCALSERVERADDR
@@ -42,24 +48,24 @@ typedef enum {
     PACKET_BYE
 } ProtoPID;
 
-typedef struct {
+typedef PACKED(struct {
     ProtoPID pid;
     uint32_t remote_addr;
     uint16_t remote_port;
     char password[PASSWD_LEN];
-} ProtoLoginPacket;
+}) ProtoLoginPacket;
 
-typedef struct {
+typedef PACKED(struct {
     ProtoPID pid;
     uint32_t cid; // ignored on serverside for estab packet
-} ProtoEstabNewCPacket, ProtoCClosePacket, ProtoCReadPacket;
+}) ProtoEstabNewCPacket, ProtoCClosePacket, ProtoCReadPacket;
 
-typedef struct {
+typedef PACKED(struct {
     ProtoPID pid;
     uint32_t cid;
     uint16_t nb;
     char bytes[16384];
-} ProtoCWritePacket;
+}) ProtoCWritePacket;
 
 typedef union {
     ProtoPID id;
@@ -437,7 +443,7 @@ int parse_port(char* str) {
     return p;
 }
 
-void send_packet(int sock, ProtoPID id, ...)
+void send_packet(int sock, int id, ...)
 {
     va_list va;
     va_start(va, id);

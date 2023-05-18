@@ -1,6 +1,6 @@
 CC=cc
 CXX=g++
-CFLAGS=-Wall -Wextra -pipe -pedantic -ggdb
+CFLAGS=-Wall -Wextra -pipe -pedantic -O3 -fshort-enums -ggdb
 OBJS=src/main.o
 
 .SUFFIXES: .c .cpp .o
