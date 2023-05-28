@@ -503,6 +503,15 @@ void send_packet(int sock, int id, ...)
 #endif
 }
 
+void connpool_delete_all(ConnectionPool *cp, PollPool *pp)
+{
+    for (size_t i = 0, n = 0; i < cp->count; i++, n++) {
+        while (!(cp->bitmap[FASTDIV64(n)] >> FASTMOD64(n))) n++;
+        connpool_delete_cn(cp, n);
+        if (pp) pollpool_delete_fd(pp, cp->cs[n].fd);
+    }
+}
+
 char* shift(int *argc, char*** argv)
 {
     if (!argc) return NULL;
@@ -620,6 +629,20 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
     return PACKET_HANDLER_ERR_OK;
 }
 
+void reconnect(int* sock, int addr, int port)
+{
+    printf("Connection losed: reconnecting...\n");
+
+    close(*sock);
+    *sock = socket(AF_INET, SOCK_STREAM, 0);
+
+    while (true) {
+        if (init_sock(*sock, addr, port, INIT_SOCK_CONNECT) == 0) break;
+
+        sleep(10);
+    }
+}
+
 int main(int argc, char** argv)
 {
     char* progname = shift(&argc, &argv);
@@ -662,12 +685,12 @@ int main(int argc, char** argv)
             return 1;
         }
 
+login:
         send_packet(psock, PACKET_LOGIN, caddr, pport, args[3]);
 
         ProtoPacket packet;
         PacketReader pr = {0};
         if (packet_reader_read_packet(psock, &pr, &packet)) {
-connlosed:
             fprintf(stderr, "%s: ERR: connection losed.\n",
                     progname);
             exit(1);
@@ -699,10 +722,18 @@ connlosed:
                 if (currentpoll->fd == psock && (currentpoll->revents & POLLIN)) {
                     currentpoll->revents = 0;
                     do {
-                        if (packet_reader_read_packet(psock, &pr, &packet)) goto connlosed;
+                        if (packet_reader_read_packet(psock, &pr, &packet)) {
+
+                            connpool_delete_all(&cp, &pp);
+                            reconnect(&psock, caddr, pport);
+                            goto login;
+                        }
                         int phe = packet_handler(&packet, &pctx);
-                        assert(phe != PACKET_HANDLER_BYE_RECEIVED
-                                && phe != PACKET_HANDLER_ERR_INCORRECT_PACKET_ID);
+                        if (phe == PACKET_HANDLER_BYE_RECEIVED
+                                || phe == PACKET_HANDLER_ERR_INCORRECT_PACKET_ID) {
+                            pctx.handle_conns = false;
+                            break;
+                        }
                     } while (packet_reader_is_avail(&pr));
                 } else if (currentpoll->revents & POLLIN) {
                     char data[sizeof(((ProtoCWritePacket*)0)->bytes)];
@@ -791,10 +822,11 @@ init_bind_err:
                 .cp = &cp,
                 .typ = CONNTYPE_PROXY,
                 .fdq = &queue,
-                .clisock_pfd = clisock_pfd
+                .clisock_pfd = clisock_pfd,
+                .handle_conns = true
             };
 
-            while (true) {
+            while (pctx.handle_conns) {
                 poll(pp.pfds, pp.count, -1);
 
                 for (size_t i = 0; i < pp.count; ++i) {
@@ -802,14 +834,17 @@ init_bind_err:
                     if (currentpoll->fd == clisock && (currentpoll->revents & POLLIN)) {
                         currentpoll->revents = 0;
                         int* fd = queue_push(&queue);
-                        if (!fd) {
-                            currentpoll->events = 0;
-                        } else *fd = accept(clisock, NULL, NULL);
-                        send_packet(essock, PACKET_ESTABNEWC);
+                        if (fd) {
+                            *fd = accept(clisock, NULL, NULL);
+                            send_packet(essock, PACKET_ESTABNEWC);
+                        } else currentpoll->events = 0;
                     } else if (currentpoll->fd == essock && (currentpoll->revents & POLLIN)) {
                         currentpoll->revents = 0;
                         do {
-                            if (packet_reader_read_packet(essock, &pr, &packet)) goto connlosed;
+                            if (packet_reader_read_packet(essock, &pr, &packet)) {
+                                pctx.handle_conns = false;
+                                break;
+                            }
                             int phe = packet_handler(&packet, &pctx);
                             if (phe == PACKET_HANDLER_BYE_RECEIVED
                                     || phe == PACKET_HANDLER_ERR_INCORRECT_PACKET_ID)
@@ -821,7 +856,7 @@ init_bind_err:
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                         if (cid == UINT32_MAX || nb < 0) {
                             pollpool_delete_fd(&pp, currentpoll->fd);
-                            if (cid != UINT32_MAX) 
+                            if (cid != UINT32_MAX)
                                 connpool_delete_cn(&cp, cid);
                             else close(currentpoll->fd);
                         } else if (!nb) {
@@ -847,6 +882,9 @@ init_bind_err:
                     }
                 }
             }
+
+            connpool_delete_all(&cp, &pp);
+
             free(pp.pfds);
             free(cp.cs);
             free(cp.bitmap);
