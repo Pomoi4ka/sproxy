@@ -610,6 +610,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
         case PACKET_CCLOSE:
             {
                 Connection* c = connpool_get_conn_by_cid(ctx->cp, p->as_closep.cid);
+                if (!c) break;
                 if (ctx->typ == CONNTYPE_LOCALSERVER && !c->assoced) break;
                 int fd = connpool_delete_cn(ctx->cp, p->as_closep.cid);
                 if (fd >= 0) pollpool_delete_fd(ctx->pp, fd);
