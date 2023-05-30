@@ -50,8 +50,6 @@
 #   define poll WSAPoll
 #endif
 
-#define DEBUG
-
 #ifndef _WIN32
 typedef
 #endif
