@@ -1,20 +1,25 @@
 #include <stdio.h>
-#include <sys/socket.h>
-#include <arpa/inet.h>
-#include <netinet/in.h>
-#include <netinet/tcp.h>
+#include <stdbool.h>
 #include <stdlib.h>
 #include <string.h>
 #include <stdint.h>
-#include <sys/ioctl.h>
-#include <unistd.h>
-#include <stdbool.h>
-#include <errno.h>
-#include <poll.h>
-#include <assert.h>
-#include <signal.h>
-#include <fcntl.h>
 #include <stdarg.h>
+#include <assert.h>
+
+#ifdef _WIN32
+#   include <winsock2.h>
+#else
+#   include <sys/socket.h>
+#   include <arpa/inet.h>
+#   include <netinet/in.h>
+#   include <netinet/tcp.h>
+#   include <sys/ioctl.h>
+#   include <unistd.h>
+#   include <errno.h>
+#   include <poll.h>
+#   include <signal.h>
+#   include <fcntl.h>
+#endif
 
 #include "macros.h"
 #include <stddef.h>
@@ -22,10 +27,10 @@
 #define PASSWD_LEN 9
 #define PACKET_REAEDER_BUFFER_SIZE (64<<10)
 
-#ifndef PACKED
-#define PACKED(x) x __attribute__((__packed__))
+#ifdef _WIN32
+#   define PACKED(x) __pragma(pack(push, 1)) x __pragma(pack(pop))
 #else
-#define PACKED(x) x
+#   define PACKED(x) x __attribute__((__packed__))
 #endif
 
 #define QUEUE_SIZE 10
@@ -38,7 +43,17 @@
      127 << 8*0)
 #endif //LOCALSERVERADDR
 
-typedef enum {
+#ifndef _WIN32
+#   define closesocket close
+#else
+#   define sleep Sleep
+#   define poll WSAPoll
+#endif
+
+#ifndef _WIN32
+typedef
+#endif
+enum {
     PACKET_LOGIN,
     PACKET_GREETING,
     PACKET_ESTABNEWC,
@@ -47,7 +62,14 @@ typedef enum {
     PACKET_CREAD,
     PACKET_CWRITE,
     PACKET_BYE
-} ProtoPID;
+}
+
+#ifdef _WIN32
+;
+typedef uint8_t
+#endif
+
+ProtoPID;
 
 typedef PACKED(struct {
     ProtoPID pid;
@@ -311,7 +333,12 @@ int connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
         break;
     }
 
+#ifdef _WIN32
+    int opt = 0;
+    ioctlsocket(fd, FIONBIO, &opt);
+#else
     fcntl(fd, F_SETFL, 0);
+#endif
 
     if (pp) pollpool_append(pp, fd, async ? POLLOUT : POLLIN);
     cp->cs[idx] = (Connection) {
@@ -353,7 +380,7 @@ int connpool_delete_cn(ConnectionPool *cp, uint32_t cid)
 
     cp->bitmap[FASTDIV64(cid)] &= ~(1LLU << FASTMOD64(cid));
 
-    close(c->fd);
+    closesocket(c->fd);
     cp->count--;
 
     return c->fd;
@@ -412,14 +439,24 @@ int init_sock(int s, uint32_t addr, uint16_t port, int mode)
 {
     int opt = 1;
 
+#ifdef _WIN32
+    setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&opt, sizeof(opt));
+#else
     setsockopt(s, SOL_TCP, TCP_NODELAY, &opt, sizeof(opt));
+#endif
 
     if (mode == INIT_SOCK_BIND) {
+#ifndef _WIN32
         setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+#endif
 
         struct sockaddr_in sain = {
+#ifdef _WIN32
+            .sin_addr.s_addr = 0,
+#else
             .sin_addr.s_addr = (in_addr_t) 0,
+#endif
             .sin_port = htons(port),
             .sin_family = AF_INET
         };
@@ -428,12 +465,22 @@ int init_sock(int s, uint32_t addr, uint16_t port, int mode)
         listen(s, 10);
     } else {
         struct sockaddr_in sain = {
+#ifdef _WIN32
+            .sin_addr.s_addr = addr,
+#else
             .sin_addr.s_addr = (in_addr_t) addr,
+#endif
             .sin_port = htons(port),
             .sin_family = AF_INET
         };
-        if (mode == INIT_SOCK_ACONNECT)
+        if (mode == INIT_SOCK_ACONNECT) {
+#ifdef _WIN32
+            int opt = 1;
+            ioctlsocket(s, FIONBIO, &opt);
+#else
             fcntl(s, F_SETFL, O_NONBLOCK);
+#endif
+        }
         if (connect(s, (struct sockaddr*)&sain, sizeof(sain)) < 0)
             return errno == EINPROGRESS ? 0 : -errno;
     }
@@ -484,6 +531,9 @@ void send_packet(int sock, int id, ...)
         packet.as_writep.nb = n;
         memcpy(packet.as_writep.bytes, buffer, n);
     } break;
+    case PACKET_ASSOC:
+        packet.as_assocp.cid = va_arg(va, uint32_t);
+        break;
     case PACKET_CCLOSE:
         packet.as_closep = (ProtoCClosePacket) {
             .cid = va_arg(va, uint32_t),
@@ -501,7 +551,7 @@ void send_packet(int sock, int id, ...)
 
     va_end(va);
     packet.id = id;
-    send(sock, &packet, get_packet_size(&packet), 0);
+    send(sock, (const char*)&packet, get_packet_size(&packet), 0);
 
 #ifdef DEBUG
     printf("Sended %s (%d)\n", packet_to_str(packet.id), packet.id);
@@ -585,7 +635,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 int sock = socket(AF_INET, SOCK_STREAM, 0);
 
                 if (init_sock(sock, LOCALSERVERADDR, ctx->localserverport, INIT_SOCK_ACONNECT) < 0) {
-                    close(sock);
+                    closesocket(sock);
                     send_packet(ctx->sock, PACKET_ESTABNEWC, UINT32_MAX);
                     return PACKET_HANDLER_ERR_COULDNT_CONNECT_TO_LOCAL_SERVER;
                     break;
@@ -595,7 +645,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 int fd = queue_pop(ctx->fdq);
                 ctx->clisock_pfd->events = POLLIN;
                 if (p->as_estabnewc.cid == UINT32_MAX) {
-                    close(fd);
+                    closesocket(fd);
                     break;
                 }
                 connpool_new_cn2(ctx->cp, ctx->pp, fd, p->as_estabnewc.cid);
@@ -648,7 +698,7 @@ void reconnect(int* sock, int addr, int port)
 {
     printf("Connection losed: reconnecting...\n");
 
-    close(*sock);
+    closesocket(*sock);
     *sock = socket(AF_INET, SOCK_STREAM, 0);
 
     while (true) {
@@ -668,7 +718,11 @@ int main(int argc, char** argv)
         return 1;
     }
 
+#ifndef _WIN32
     signal(SIGPIPE, SIG_IGN);
+#else
+    WSAStartup(MAKEWORD(2, 2), (WSADATA[]){0});
+#endif
     if (strcmp(mode, "serverside") == 0) {
         char* args[4] = {NULL};
         for (int i = 0; i < 4; ++i)
@@ -684,7 +738,11 @@ int main(int argc, char** argv)
             return 1;
         }
 
+#ifdef _WIN32
+        int result = InetPtonW(AF_INET, args[1], &caddr);
+#else
         int result = inet_aton(args[1], (struct in_addr*)&caddr);
+#endif
         if (!result) {
             fprintf(stderr, "%s: ERR: incorrect addr `%s`\n", progname, args[1]);
             return 1;
@@ -756,7 +814,7 @@ login:
                     int nb = recv(currentpoll->fd, data, sizeof(data), 0);
                     uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                     if (cid == UINT32_MAX || nb < 0) {
-                        close(currentpoll->fd);
+                        closesocket(currentpoll->fd);
                         pollpool_delete_fd(&pp, currentpoll->fd);
                     } else if (!nb) {
                         send_packet(psock, PACKET_CCLOSE, cid);
@@ -783,7 +841,7 @@ login:
                         goto login;
                     }
                     uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
-                    if (cid == UINT32_MAX) close(currentpoll->fd);
+                    if (cid == UINT32_MAX) closesocket(currentpoll->fd);
                     else connpool_delete_cn(&cp, cid);
                     pollpool_delete_fd(&pp, currentpoll->fd);
                 }
@@ -813,7 +871,7 @@ init_bind_err:
             }
 
             int essock = accept(essockl, NULL, NULL);
-            close(essockl);
+            closesocket(essockl);
 
             PacketReader pr = {0};
             ProtoPacket packet = {0};
@@ -823,7 +881,7 @@ init_bind_err:
             if (packet_reader_read_packet(essock, &pr, &packet) ||
                     packet.id != PACKET_LOGIN ||
                     memcmp(packet.as_login.password, passwd, PASSWD_LEN) != 0) {
-                close(essock);
+                closesocket(essock);
                 continue;
             }
 
@@ -880,7 +938,7 @@ init_bind_err:
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                         if (cid == UINT32_MAX || nb < 0) {
                             pollpool_delete_fd(&pp, currentpoll->fd);
-                            if (cid == UINT32_MAX) close(currentpoll->fd);
+                            if (cid == UINT32_MAX) closesocket(currentpoll->fd);
                             else connpool_delete_cn(&cp, cid);
                         } else if (!nb) {
                             send_packet(essock, PACKET_CCLOSE, cid);
@@ -899,7 +957,8 @@ init_bind_err:
                         currentpoll->revents = 0;
                     } else if (currentpoll->revents) {
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
-                        if (cid == UINT32_MAX) close(currentpoll->fd);
+                        if (cid == UINT32_MAX)
+                            closesocket(currentpoll->fd);
                         else connpool_delete_cn(&cp, cid);
                         pollpool_delete_fd(&pp, currentpoll->fd);
                     }
@@ -912,7 +971,7 @@ init_bind_err:
             free(cp.cs);
             free(cp.bitmap);
 
-            close(essock);
+            closesocket(essock);
         }
     } else {
         fprintf(stderr, "%s: ERR: Unknown mode `%s`\n", progname, mode);
