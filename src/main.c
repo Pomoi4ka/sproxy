@@ -54,7 +54,7 @@
 
 #ifndef _WIN32
 typedef
-#else
+#endif
 enum {
     PACKET_LOGIN,
     PACKET_GREETING,
@@ -65,7 +65,6 @@ enum {
     PACKET_CWRITE,
     PACKET_BYE
 }
-#endif
 
 #ifdef _WIN32
 ;
@@ -469,9 +468,9 @@ int init_sock(int s, uint32_t addr, uint16_t port, int mode)
     } else {
         struct sockaddr_in sain = {
 #ifdef _WIN32
-            .sin_addr.s_addr = 0,
+            .sin_addr.s_addr = addr,
 #else
-            .sin_addr.s_addr = (in_addr_t) 0,
+            .sin_addr.s_addr = (in_addr_t) addr,
 #endif
             .sin_port = htons(port),
             .sin_family = AF_INET
