@@ -753,11 +753,7 @@ int main(int argc, char** argv)
             return 1;
         }
 
-#ifdef _WIN32
-        int result = InetPtonW(AF_INET, args[1], &caddr);
-#else
-        int result = inet_aton(args[1], (struct in_addr*)&caddr);
-#endif
+        int result = inet_pton(AF_INET, args[1], &caddr);
         if (!result) {
             fprintf(stderr, "%s: ERR: incorrect addr `%s`\n", progname, args[1]);
             return 1;
