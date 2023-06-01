@@ -448,7 +448,7 @@ int init_sock(int s, uint32_t addr, uint16_t port, int mode)
 {
     int opt = 1;
 
-#ifdef _WIN32
+#ifndef SOL_TCP
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&opt, sizeof(opt));
 #else
     setsockopt(s, SOL_TCP, TCP_NODELAY, &opt, sizeof(opt));
