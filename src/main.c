@@ -48,6 +48,7 @@
 #else
 #   define sleep Sleep
 #   define poll WSAPoll
+typedef int socklen_t;
 #endif
 
 #ifndef _WIN32
