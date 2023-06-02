@@ -653,9 +653,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
             } else if (ctx->typ == CONNTYPE_PROXY) {
                 int fd = queue_pop(ctx->fdq);
                 ctx->clisock_pfd->events = POLLIN;
-                if (p->as_estabnewc.cid == UINT32_MAX ||
-                        getsockname(fd, (struct sockaddr[]){0}, (socklen_t[]){128}) < 0 ||
-                        getpeername(fd, (struct sockaddr[]){0}, (socklen_t[]){128}) < 0) {
+                if (p->as_estabnewc.cid == UINT32_MAX) {
                     closesocket(fd);
                     break;
                 }
