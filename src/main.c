@@ -856,7 +856,10 @@ login:
                     }
                     uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                     if (cid == UINT32_MAX) closesocket(currentpoll->fd);
-                    else connpool_delete_cn(&cp, cid);
+                    else {
+                        connpool_delete_cn(&cp, cid);
+                        send_packet(psock, PACKET_CCLOSE, cid);
+                    }
                     pollpool_delete_fd(&pp, currentpoll->fd);
                 }
             }
@@ -976,7 +979,10 @@ init_bind_err:
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                         if (cid == UINT32_MAX)
                             closesocket(currentpoll->fd);
-                        else connpool_delete_cn(&cp, cid);
+                        else {
+                            connpool_delete_cn(&cp, cid);
+                            send_packet(essock, PACKET_CCLOSE, cid);
+                        }
                         pollpool_delete_fd(&pp, currentpoll->fd);
                     }
                 }
