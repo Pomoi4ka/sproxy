@@ -272,7 +272,7 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
                 + (packet_off >= dataoff ? pp->as_writep.nb :
                         0);
         else expected = get_packet_size(pp) - packet_off;
-        size_t avail = pr->buffer_size > pr->data_off ?
+        size_t avail = pr->buffer_size >= pr->data_off ?
             pr->buffer_size - pr->data_off :
             sizeof(pr->buffer) - pr->data_off;
         memcpyupto(((char*)pp) + packet_off,
