@@ -236,59 +236,65 @@ void print_packet(const ProtoPacket* p)
 
 typedef struct {
     char buffer[PACKET_REAEDER_BUFFER_SIZE];
-    size_t buffer_size;
-    size_t data_off;
+    int buffer_size;
+    int data_off;
+    int avail;
 } PacketReader;
 
 #define memcpyupto(dst, src, n1, n2, x) memcpy((dst), (src), ((x) = ((n1) > (n2) ? (n2) : (n1))))
 
 int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
 {
-    size_t packet_off = 0;
+    int packet_off = 0;
 
     memset(pp, 0, sizeof(*pp));
 
     while (true) {
-        if (pr->buffer_size == pr->data_off) {
+        if (!pr->avail) {
             int result = recv(sock, pr->buffer + pr->buffer_size, sizeof(pr->buffer) - pr->buffer_size, 0);
 
             if (result <= 0) return 1;
 
             pr->buffer_size += result;
+            pr->avail += result;
             if (pr->buffer_size == sizeof(pr->buffer))
                 pr->buffer_size = 0;
        }
 
         if (!packet_off) {
             pp->id = pr->buffer[pr->data_off++];
+            pr->avail--;
             packet_off++;
         }
 
-        size_t n;
-        const size_t dataoff = offsetof(ProtoCWritePacket, bytes);
-        size_t expected;
+        int n;
+        const int dataoff = offsetof(ProtoCWritePacket, bytes);
+        int expected;
         if (pp->id == PACKET_CWRITE)
             expected = dataoff - packet_off
                 + (packet_off >= dataoff ? pp->as_writep.nb :
                         0);
-        else expected = get_packet_size(pp) - packet_off;
-        size_t avail = pr->buffer_size >= pr->data_off ?
-            pr->buffer_size - pr->data_off :
-            sizeof(pr->buffer) - pr->data_off;
+        else {
+            size_t psz = get_packet_size(pp);
+            assert(psz != INT64_MAX && "unknown packet");
+            expected = psz - packet_off;
+        }
+        assert(expected >= 0);
         memcpyupto(((char*)pp) + packet_off,
                 pr->buffer + pr->data_off,
                 expected,
-                avail,
+                pr->avail,
                 n);
         pr->data_off += n;
         packet_off += n;
+        pr->avail -= n;
         if (pr->data_off == sizeof(pr->buffer))
             pr->data_off = 0;
 
         if (pp->id == PACKET_CWRITE ?
                 packet_off >= dataoff ?
-                    dataoff + pp->as_writep.nb <= packet_off :
-                    expected <= n :
+                    (int) get_packet_size(pp) <= packet_off :
+                    false :
                 expected <= n)
             break;
     }
@@ -298,7 +304,7 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
 
 int packet_reader_is_avail(PacketReader* pr)
 {
-    return pr->buffer_size != pr->data_off;
+    return !!pr->avail;
 }
 
 #define FASTDIV8(x) ((x) >> 3LLU)
