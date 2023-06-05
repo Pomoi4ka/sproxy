@@ -26,7 +26,9 @@
 
 #define PASSWD_LEN 9
 #define PACKET_REAEDER_BUFFER_SIZE (64<<10)
-#define CONNECTION_BUFFER_SIZE (8<<20) // 8 MiBs is enough for everyone
+#define CONNECTION_BUFFER_SIZE (2<<20) // 2 MiBs is enough for everyone
+#define REMOTE_CONNECTION_BUFFER_THRESHOLD 4096
+#define PACKET_OVERFEED_THRESHOLD 500
 
 #ifdef _WIN32
 #   define PACKED(x) __pragma(pack(push, 1)) x __pragma(pack(pop))
@@ -138,17 +140,19 @@ size_t get_packet_size(ProtoPacket* packet)
 }
 
 typedef struct {
+    int off_write;
+    int off_read;
+    int avail;
+    char* buff;
+} Buffer;
+
+typedef struct {
     int fd;
     bool connecting;
     bool assoced; // ignored on proxyside
+    bool closed;
     int rb_avail;
-    // Keep in mind that it's more like an available size
-    // for writes. So it's mutable and the value is changing
-    // during the handling
-
-    int lb_off;
-    int lb_avail;
-    char* buff;
+    Buffer lb;
 } Connection;
 
 typedef struct {
@@ -239,8 +243,14 @@ void print_packet(const ProtoPacket* p)
             }
             break;
         case PACKET_ESTABNEWC:
+            printf("    cid: %d\n", p->as_readp.cid);
+            printf("    alloc: %d\n", p->as_readp.buffdata);
+            break;
+       case PACKET_CREAD:
+            printf("    cid: %d\n", p->as_readp.cid);
+            printf("    free: %d\n", p->as_readp.buffdata);
+            break;
         case PACKET_CCLOSE:
-        case PACKET_CREAD:
         case PACKET_ASSOC:
             printf("    cid: %d\n", p->as_closep.cid);
         default: break;
@@ -328,7 +338,7 @@ int packet_reader_is_avail(PacketReader* pr)
 #define FASTDIV64(x) ((x) >> 6LLU)
 #define FASTMOD64(x) ((x) & 63LLU)
 
-uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
+uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async, int rbuffsz)
 {
     if (!cp) return -1;
 
@@ -383,9 +393,14 @@ uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async)
         .fd = fd,
         .connecting = async,
         .assoced = false,
-        .lb_off = 0,
-        .lb_avail = CONNECTION_BUFFER_SIZE,
-        .buff = buff,
+        .closed = false,
+        .rb_avail = rbuffsz,
+        .lb = (Buffer) {
+            .off_write = 0,
+            .off_read = 0,
+            .avail = CONNECTION_BUFFER_SIZE,
+            .buff = buff,
+        },
     };
 
     cp->count++;
@@ -421,7 +436,7 @@ int connpool_delete_cn2(ConnectionPool *cp, uint32_t cid)
 
     cp->bitmap[FASTDIV64(cid)] &= ~(1LLU << FASTMOD64(cid));
     cp->count--;
-    if (c->buff) free(c->buff);
+    if (c->lb.buff) free(c->lb.buff);
 
     return c->fd;
 }
@@ -466,10 +481,14 @@ void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid, ui
     cp->cs[cid] = (Connection) {
         .fd = fd,
         .connecting = false,
+        .closed = false,
         .rb_avail = rbuffavail,
-        .lb_off = 0,
-        .lb_avail = CONNECTION_BUFFER_SIZE,
-        .buff = (char*) malloc(CONNECTION_BUFFER_SIZE),
+        .lb = (Buffer) {
+            .off_write = 0,
+            .off_read = 0,
+            .avail = CONNECTION_BUFFER_SIZE,
+            .buff = (char*) malloc(CONNECTION_BUFFER_SIZE),
+        }
     };
     cp->count++;
 }
@@ -633,38 +652,61 @@ void connpool_delete_all(ConnectionPool *cp, PollPool *pp)
     }
 }
 
-void conn_append_buff(Connection* cn, const char* b, int bc)
+void conn_append_buff(Connection* cn, const char* bf, int bc)
 {
-    assert(cn->lb_avail >= bc && "to many data");
+    assert(cn->lb.avail >= bc && "too many data");
+    Buffer *b = &cn->lb;
 
-    int avail;
+    int avail = 0, ttl = 0;
 
     do {
-        avail = MIN(cn->lb_avail, CONNECTION_BUFFER_SIZE - cn->lb_off);
+        int offa = b->off_write - b->off_read;
+        if (offa <= 0 && b->avail)
+            avail = CONNECTION_BUFFER_SIZE - b->off_read;
+        else avail = offa;
+
+        assert(avail >= 0);
         int n;
-        memcpyupto(&cn->buff[cn->lb_off], b, bc, avail, n);
-        cn->lb_avail -= n;
-        cn->lb_off += n;
-    } while (avail);
+        memcpyupto(&b->buff[b->off_read], &bf[ttl], bc, avail, n);
+        b->avail -= n;
+        b->off_read += n;
+        if (b->off_read >= CONNECTION_BUFFER_SIZE)
+            b->off_read = 0;
+        bc -= n;
+        ttl += n;
+    } while (bc);
 }
 
-int conn_send_buff(Connection *cn)
+int conn_send_buff(Connection *cn, int* ttl)
 {
-    int ttl = 0;
+    Buffer* b = &cn->lb;
+    int avail;
     while (true) {
-        char *buf = cn->buff + ((cn->lb_off + cn->lb_avail) % CONNECTION_BUFFER_SIZE);
-        int avail = MIN(cn->lb_avail, CONNECTION_BUFFER_SIZE - cn->lb_off);
+        int offa = b->off_read - b->off_write;
+        if (offa < 0 || !b->avail)
+            avail = CONNECTION_BUFFER_SIZE - b->off_write;
+        else avail = offa;
 
         if (!avail) break;
-        int n = send(cn->fd, buf, avail, 0);
+        int n = send(cn->fd, &b->buff[b->off_write], avail, 0);
 
-        if (n == EAGAIN) break;
-        else if (n < 0) return -1;
-        cn->lb_avail += n;
-        ttl += n;
+        if (n < 0) {
+            if (errno == EAGAIN) return 0;
+            else return -1;
+        }
+        b->avail += n;
+        b->off_write += n;
+        if (b->off_write >= CONNECTION_BUFFER_SIZE)
+            b->off_write = 0;
+        *ttl += n;
     }
 
-    return ttl;
+    return 1;
+}
+
+bool buffer_is_empty(Buffer b)
+{
+    return b.avail == CONNECTION_BUFFER_SIZE;
 }
 
 char* shift(int *argc, char*** argv)
@@ -738,7 +780,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                     return PACKET_HANDLER_ERR_COULDNT_CONNECT_TO_LOCAL_SERVER;
                     break;
                 }
-                connpool_new_cn(ctx->cp, ctx->pp, sock, true);
+                connpool_new_cn(ctx->cp, ctx->pp, sock, true, p->as_estabnewc.buffdata);
             } else if (ctx->typ == CONNTYPE_PROXY) {
                 int fd = queue_pop(ctx->fdq);
                 ctx->clisock_pfd->events = POLLIN;
@@ -753,14 +795,19 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
         case PACKET_ASSOC:
             {
                 Connection* c = connpool_get_conn_by_cid(ctx->cp, p->as_assocp.cid);
-                c->assoced = true;
+                if (c) c->assoced = true;
             } break;
         case PACKET_CCLOSE:
             {
                 Connection* c = connpool_get_conn_by_cid(ctx->cp, p->as_closep.cid);
                 if (!c || (ctx->typ == CONNTYPE_LOCALSERVER && !c->assoced)) break;
-                int fd = connpool_delete_cn(ctx->cp, p->as_closep.cid);
-                if (fd >= 0) pollpool_delete_fd(ctx->pp, fd);
+                if (buffer_is_empty(c->lb)) {
+                    int fd = connpool_delete_cn(ctx->cp, p->as_readp.cid);
+                    pollpool_delete_fd(ctx->pp, fd);
+                } else {
+                    c->closed = true;
+                    pollpool_get_pfd_by_fd(ctx->pp, c->fd)->events |= POLLOUT;
+                }
             } break;
         case PACKET_CREAD:
             {
@@ -768,7 +815,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 if (!cn || (ctx->typ == CONNTYPE_LOCALSERVER && !cn->assoced)) break;
 
                 cn->rb_avail += p->as_readp.buffdata;
-                pollpool_get_pfd_by_fd(ctx->pp, cn->fd)->events |= POLLIN;
+                if (cn->rb_avail > REMOTE_CONNECTION_BUFFER_THRESHOLD) pollpool_get_pfd_by_fd(ctx->pp, cn->fd)->events |= POLLIN;
             } break;
         case PACKET_CWRITE:
             {
@@ -776,6 +823,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
                 if (!cn || (ctx->typ == CONNTYPE_LOCALSERVER && !cn->assoced)) break;
 
                 conn_append_buff(cn, p->as_writep.bytes, p->as_writep.nb);
+                pollpool_get_pfd_by_fd(ctx->pp, cn->fd)->events |= POLLOUT;
             } break;
 
         case PACKET_BYE:
@@ -885,19 +933,23 @@ login:
 
             for (size_t i = 0; i < pp.count; ++i) {
                 struct pollfd *currentpoll = &pp.pfds[i];
-                if (currentpoll->fd == psock && ((currentpoll->revents & POLLIN) || packet_reader_is_avail(&pr))) {
+                if (currentpoll->fd == psock && (currentpoll->revents & POLLIN)) {
                     currentpoll->revents = 0;
-                    if (packet_reader_read_packet(psock, &pr, &packet)) {
-                        connpool_delete_all(&cp, &pp);
-                        reconnect(&psock, caddr, pport);
-                        goto login;
-                    }
-                    int phe = packet_handler(&packet, &pctx);
-                    if (phe == PACKET_HANDLER_BYE_RECEIVED
-                            || phe == PACKET_HANDLER_ERR_INCORRECT_PACKET_ID) {
-                        pctx.handle_conns = false;
-                        break;
-                    }
+                    int i = 0;
+                    do {
+                        if (packet_reader_read_packet(psock, &pr, &packet)) {
+                            connpool_delete_all(&cp, &pp);
+                            reconnect(&psock, caddr, pport);
+                            goto login;
+                        }
+                        int phe = packet_handler(&packet, &pctx);
+                        if (phe == PACKET_HANDLER_BYE_RECEIVED
+                                || phe == PACKET_HANDLER_ERR_INCORRECT_PACKET_ID) {
+                            pctx.handle_conns = false;
+                            break;
+                        }
+                        i++;
+                    } while (packet_reader_is_avail(&pr) && i < PACKET_OVERFEED_THRESHOLD);
                     continue;
                 }
                 if (currentpoll->revents & POLLIN) {
@@ -910,7 +962,7 @@ login:
                         char data[sizeof(((ProtoCWritePacket*)0)->bytes)];
                         int inb = MIN((int) sizeof(data), c->rb_avail);
                         int nb = recv(currentpoll->fd, data, inb, 0);
-                        if (nb <= 0) {
+                        if (nb <= 0 || (c->closed && buffer_is_empty(c->lb))) {
                             send_packet(psock, PACKET_CCLOSE, cid);
                             connpool_delete_cn(&cp, cid);
                             pollpool_delete_fd(&pp, currentpoll->fd);
@@ -918,8 +970,8 @@ login:
                         }
                         send_packet(psock, PACKET_CWRITE, cid, data, nb);
 
-                        c->rb_avail -= inb;
-                        if (!c->rb_avail)
+                        c->rb_avail -= nb;
+                        if (c->rb_avail < REMOTE_CONNECTION_BUFFER_THRESHOLD)
                             currentpoll->events &= ~POLLIN;
                         currentpoll->revents = 0;
                     }
@@ -934,17 +986,18 @@ login:
                     Connection* c = connpool_get_conn_by_cid(&cp, cid);
                     if (c->connecting) {
                         c->connecting = false;
-                        send_packet(psock, PACKET_ESTABNEWC, cid);
+                        send_packet(psock, PACKET_ESTABNEWC, cid, c->lb.avail);
                         currentpoll->events |= POLLIN;
                         continue;
                     }
-                    int n = conn_send_buff(c);
-                    if (n < 0) {
+                    int ttl = 0;
+                    int n = conn_send_buff(c, &ttl);
+                    if (n < 0 || (c->closed && (c->lb.avail == CONNECTION_BUFFER_SIZE))) {
                         connpool_delete_cn(&cp, cid);
                         send_packet(psock, PACKET_CCLOSE, cid);
                         pollpool_delete_fd(&pp, currentpoll->fd);
-                    } else
-                        send_packet(psock, PACKET_CREAD, cid, n);
+                    } else if (!ttl && !c->closed) currentpoll->events &= ~POLLOUT;
+                    else send_packet(psock, PACKET_CREAD, cid, ttl);
                 } else if (currentpoll->revents) {
                     if (currentpoll->fd == psock) {
                         connpool_delete_all(&cp, &pp);
@@ -1028,21 +1081,24 @@ init_bind_err:
                         int* fd = queue_push(&queue);
                         if (fd) {
                             *fd = accept(clisock, NULL, NULL);
-                            send_packet(essock, PACKET_ESTABNEWC);
+                            send_packet(essock, PACKET_ESTABNEWC, 0, CONNECTION_BUFFER_SIZE);
                         } else currentpoll->events = 0;
                         continue;
                     }
-                    if (currentpoll->fd == essock && ((currentpoll->revents & POLLIN) || packet_reader_is_avail(&pr))) {
+                    if (currentpoll->fd == essock && (currentpoll->revents & POLLIN)) {
                         currentpoll->revents = 0;
-                        if (packet_reader_read_packet(essock, &pr, &packet)) {
-                            pctx.handle_conns = false;
-                            break;
-                        }
-                        int phe = packet_handler(&packet, &pctx);
-                        if (phe == PACKET_HANDLER_BYE_RECEIVED
-                                || phe == PACKET_HANDLER_ERR_INCORRECT_PACKET_ID)
-                            break;
-                        continue;
+                        int i = 0;
+                        do {
+                            if (packet_reader_read_packet(essock, &pr, &packet)) {
+                                pctx.handle_conns = false;
+                                break;
+                            }
+                            int phe = packet_handler(&packet, &pctx);
+                            if (phe == PACKET_HANDLER_BYE_RECEIVED
+                                    || phe == PACKET_HANDLER_ERR_INCORRECT_PACKET_ID)
+                                break;
+                            i++;
+                        } while (packet_reader_is_avail(&pr) && i < PACKET_OVERFEED_THRESHOLD);
                     }
                     if (currentpoll->revents & POLLIN) {
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
@@ -1056,18 +1112,19 @@ init_bind_err:
                             int inb = MIN((int) sizeof(data), c->rb_avail);
                             int nb = recv(currentpoll->fd, data, inb, 0);
 
+                            currentpoll->revents = 0;
                             if (nb <= 0) {
                                 send_packet(essock, PACKET_CCLOSE, cid);
                                 connpool_delete_cn(&cp, cid);
                                 pollpool_delete_fd(&pp, currentpoll->fd);
+                                continue;
                             }
                             send_packet(essock, PACKET_CWRITE, cid, data, nb);
 
-                            c->rb_avail -= inb;
-                            if (!c->rb_avail)
+                            c->rb_avail -= nb;
+                            if (c->rb_avail < REMOTE_CONNECTION_BUFFER_THRESHOLD)
                                 currentpoll->events &= ~POLLIN;
 
-                            currentpoll->revents = 0;
                         }
                     } else if (currentpoll->revents & POLLOUT) {
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
@@ -1078,13 +1135,14 @@ init_bind_err:
                         }
                         currentpoll->revents = 0;
                         Connection* c = connpool_get_conn_by_cid(&cp, cid);
-                        int n = conn_send_buff(c);
-                        if (n < 0) {
+                        int ttl = 0;
+                        int n = conn_send_buff(c, &ttl);
+                        if (n < 0 || (c->closed && (c->lb.avail == CONNECTION_BUFFER_SIZE))) {
                             connpool_delete_cn(&cp, cid);
                             send_packet(essock, PACKET_CCLOSE, cid);
                             pollpool_delete_fd(&pp, currentpoll->fd);
-                        } else
-                            send_packet(essock, PACKET_CREAD, cid, n);
+                        } else if (!ttl && !c->closed) currentpoll->events &= ~POLLOUT;
+                        else send_packet(essock, PACKET_CREAD, cid, ttl);
                     } else if (currentpoll->revents) {
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                         if (cid == UINT32_MAX)
