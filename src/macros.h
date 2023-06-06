@@ -1,6 +1,8 @@
 #ifndef MACROS_H_
 #define MACROS_H_
 
+#define MAX(x, y) (x > y ? x : y)
+#define MIN(x, y) (x < y ? x : y)
 #define PARSE_PORT(arg, name, which) \
     do {                      \
         if (!arg) {       \
