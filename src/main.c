@@ -999,8 +999,10 @@ login:
                         connpool_delete_cn(&cp, cid);
                         send_packet(psock, PACKET_CCLOSE, cid);
                         pollpool_delete_fd(&pp, currentpoll->fd);
-                    } else if (n && !c->closed) currentpoll->events &= ~POLLOUT;
-                    else send_packet(psock, PACKET_CREAD, cid, ttl);
+                    } else if (!c->closed) {
+                        if (n) currentpoll->events &= ~POLLOUT;
+                        send_packet(psock, PACKET_CREAD, cid, ttl);
+                    }
                 } else if (currentpoll->revents) {
                     if (currentpoll->fd == psock) {
                         connpool_delete_all(&cp, &pp);
@@ -1144,8 +1146,10 @@ init_bind_err:
                             connpool_delete_cn(&cp, cid);
                             send_packet(essock, PACKET_CCLOSE, cid);
                             pollpool_delete_fd(&pp, currentpoll->fd);
-                        } else if (n && !c->closed) currentpoll->events &= ~POLLOUT;
-                        else send_packet(essock, PACKET_CREAD, cid, ttl);
+                        } else if (!c->closed) {
+                            if (n) currentpoll->events &= ~POLLOUT;
+                            send_packet(essock, PACKET_CREAD, cid, ttl);
+                        }
                     } else if (currentpoll->revents) {
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
                         if (cid == UINT32_MAX)
