@@ -665,7 +665,6 @@ void conn_append_buff(Connection* cn, const char* bf, int bc)
             avail = CONNECTION_BUFFER_SIZE - b->off_read;
         else avail = offa;
 
-        assert(avail >= 0);
         int n;
         memcpyupto(&b->buff[b->off_read], &bf[ttl], bc, avail, n);
         b->avail -= n;
@@ -691,7 +690,11 @@ int conn_send_buff(Connection *cn, int* ttl)
         int n = send(cn->fd, &b->buff[b->off_write], avail, 0);
 
         if (n < 0) {
+#ifdef _WIN32
+            if (WSAGetLastError() == WSAEWOULDBLOCK) return 0;
+#else
             if (errno == EAGAIN) return 0;
+#endif
             else return -1;
         }
         b->avail += n;
@@ -996,7 +999,7 @@ login:
                         connpool_delete_cn(&cp, cid);
                         send_packet(psock, PACKET_CCLOSE, cid);
                         pollpool_delete_fd(&pp, currentpoll->fd);
-                    } else if (!ttl && !c->closed) currentpoll->events &= ~POLLOUT;
+                    } else if (n && !c->closed) currentpoll->events &= ~POLLOUT;
                     else send_packet(psock, PACKET_CREAD, cid, ttl);
                 } else if (currentpoll->revents) {
                     if (currentpoll->fd == psock) {
@@ -1141,7 +1144,7 @@ init_bind_err:
                             connpool_delete_cn(&cp, cid);
                             send_packet(essock, PACKET_CCLOSE, cid);
                             pollpool_delete_fd(&pp, currentpoll->fd);
-                        } else if (!ttl && !c->closed) currentpoll->events &= ~POLLOUT;
+                        } else if (n && !c->closed) currentpoll->events &= ~POLLOUT;
                         else send_packet(essock, PACKET_CREAD, cid, ttl);
                     } else if (currentpoll->revents) {
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
