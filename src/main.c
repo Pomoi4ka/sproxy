@@ -24,6 +24,8 @@
 #include "macros.h"
 #include <stddef.h>
 
+#define SPROXYDEF static inline
+
 #define PASSWD_LEN 9
 #define PACKET_REAEDER_BUFFER_SIZE (64<<10)
 #define CONNECTION_BUFFER_SIZE (2<<20) // 2 MiBs is enough for everyone
@@ -111,7 +113,7 @@ typedef union {
     struct {ProtoPID pid;} as_bye, as_greeting;
 } ProtoPacket;
 
-size_t get_packet_size(ProtoPacket* packet)
+SPROXYDEF size_t get_packet_size(ProtoPacket* packet)
 {
     switch (packet->id) {
     case PACKET_LOGIN:
@@ -168,7 +170,7 @@ typedef struct {
     size_t capacity;
 } PollPool;
 
-struct pollfd* pollpool_append(PollPool* pp, int fd, int flags)
+SPROXYDEF struct pollfd* pollpool_append(PollPool* pp, int fd, int flags)
 {
     if (pp->count >= pp->capacity) {
         pp->capacity += 128;
@@ -196,7 +198,7 @@ const char *__packet_to_str[] = {
     [PACKET_BYE] = "bye packet",
 };
 
-const char* packet_to_str(int id)
+SPROXYDEF const char* packet_to_str(int id)
 {
     if (id > PACKET_BYE || id < PACKET_LOGIN)
         return "unknown packet";
@@ -205,7 +207,7 @@ const char* packet_to_str(int id)
 }
 #endif
 
-struct pollfd* pollpool_get_pfd_by_fd(PollPool* pp, int fd)
+SPROXYDEF struct pollfd* pollpool_get_pfd_by_fd(PollPool* pp, int fd)
 {
     for (size_t i = 0; i < pp->count; ++i) {
         if (pp->pfds[i].fd == fd)
@@ -215,7 +217,7 @@ struct pollfd* pollpool_get_pfd_by_fd(PollPool* pp, int fd)
     return NULL;
 }
 
-void pollpool_delete_fd(PollPool* pp, int fd)
+SPROXYDEF void pollpool_delete_fd(PollPool* pp, int fd)
 {
     struct pollfd* src = &pp->pfds[--pp->count];
     for (size_t i = 0; i < pp->count; ++i) {
@@ -228,7 +230,7 @@ void pollpool_delete_fd(PollPool* pp, int fd)
 }
 
 #ifdef DEBUG
-void print_packet(const ProtoPacket* p)
+SPROXYDEF void print_packet(const ProtoPacket* p)
 {
     switch (p->id) {
         case PACKET_CWRITE:
@@ -269,7 +271,7 @@ typedef struct {
 
 #define memcpyupto(dst, src, n1, n2, x) memcpy((dst), (src), ((x) = ((n1) > (n2) ? (n2) : (n1))))
 
-int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
+SPROXYDEF int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
 {
     int packet_off = 0;
 
@@ -334,7 +336,7 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
     return 0;
 }
 
-int packet_reader_is_avail(PacketReader* pr)
+SPROXYDEF int packet_reader_is_avail(PacketReader* pr)
 {
     return !!pr->avail;
 }
@@ -349,7 +351,7 @@ typedef struct {
 #define FASTDIV64(x) ((x) >> 6LLU)
 #define FASTMOD64(x) ((x) & 63LLU)
 
-uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async, int rbuffsz)
+SPROXYDEF uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async, int rbuffsz)
 {
     if (!cp) return -1;
 
@@ -419,7 +421,7 @@ uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async, i
     return idx;
 }
 
-Connection* connpool_get_conn_by_cid(ConnectionPool *cp, uint32_t cid)
+SPROXYDEF Connection* connpool_get_conn_by_cid(ConnectionPool *cp, uint32_t cid)
 {
     if (!cp->bitmap || !((cp->bitmap[FASTDIV64(cid)] >> FASTMOD64(cid)) & 1)) {
         return NULL;
@@ -428,7 +430,7 @@ Connection* connpool_get_conn_by_cid(ConnectionPool *cp, uint32_t cid)
     return &cp->cs[cid];
 }
 
-uint32_t connpool_get_cid_by_fd(ConnectionPool* cp, int fd)
+SPROXYDEF uint32_t connpool_get_cid_by_fd(ConnectionPool* cp, int fd)
 {
     for (uint64_t i = 0, n = 0; i < cp->count; ++i, n++) {
         while (!((cp->bitmap[FASTDIV64(n)] >> FASTMOD64(n)) & 1))
@@ -440,7 +442,7 @@ uint32_t connpool_get_cid_by_fd(ConnectionPool* cp, int fd)
     return UINT32_MAX;
 }
 
-int connpool_delete_cn2(ConnectionPool *cp, uint32_t cid)
+SPROXYDEF int connpool_delete_cn2(ConnectionPool *cp, uint32_t cid)
 {
     Connection *c = connpool_get_conn_by_cid(cp, cid);
     if (!c) return -1;
@@ -452,7 +454,7 @@ int connpool_delete_cn2(ConnectionPool *cp, uint32_t cid)
     return c->fd;
 }
 
-int connpool_delete_cn(ConnectionPool *cp, uint32_t cid)
+SPROXYDEF int connpool_delete_cn(ConnectionPool *cp, uint32_t cid)
 {
     int fd = connpool_delete_cn2(cp, cid);
 
@@ -462,7 +464,7 @@ int connpool_delete_cn(ConnectionPool *cp, uint32_t cid)
     return fd;
 }
 
-void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid, uint32_t rbuffavail)
+SPROXYDEF void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid, uint32_t rbuffavail)
 {
     Connection* c;
     if ((c = connpool_get_conn_by_cid(cp, cid))) {
@@ -504,7 +506,7 @@ void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid, ui
     cp->count++;
 }
 
-void connpool_append_pollpool(ConnectionPool *cp, PollPool* pp, int fls)
+SPROXYDEF void connpool_append_pollpool(ConnectionPool *cp, PollPool* pp, int fls)
 {
     Connection *c = cp->cs;
     for (size_t i = 0; i < cp->count; ++i) {
@@ -514,7 +516,7 @@ void connpool_append_pollpool(ConnectionPool *cp, PollPool* pp, int fls)
     }
 }
 
-void usage(FILE* stream)
+SPROXYDEF void usage(FILE* stream)
 {
     fprintf(stream, "Usage:\n");
     fprintf(stream, "    ./sproxy [{flags}] serverside {port} {proxy address} {proxy port} [{password}]\n");
@@ -533,7 +535,7 @@ enum {
     INIT_SOCK_BIND,
 };
 
-int init_sock(int s, uint32_t addr, uint16_t port, int mode)
+SPROXYDEF int init_sock(int s, uint32_t addr, uint16_t port, int mode)
 {
     int opt = !!(mode & INIT_SOCK_NODELAY);
 
@@ -593,7 +595,7 @@ int init_sock(int s, uint32_t addr, uint16_t port, int mode)
     return 0;
 }
 
-int parse_port(char* str) {
+SPROXYDEF int parse_port(char* str) {
     char *endptr;
     int64_t p = strtoll(str, &endptr, 10);
     if (p < 0 || p > UINT16_MAX || *endptr != '\0') {
@@ -602,7 +604,7 @@ int parse_port(char* str) {
     return p;
 }
 
-void send_packet(int sock, int id, ...)
+SPROXYDEF void send_packet(int sock, int id, ...)
 {
     va_list va;
     va_start(va, id);
@@ -670,7 +672,7 @@ void send_packet(int sock, int id, ...)
 #endif
 }
 
-void connpool_delete_all(ConnectionPool *cp, PollPool *pp)
+SPROXYDEF void connpool_delete_all(ConnectionPool *cp, PollPool *pp)
 {
     for (size_t i = 0, n = 0; i < cp->count; i++, n++) {
         while (!(cp->bitmap[FASTDIV64(n)] >> FASTMOD64(n))) n++;
@@ -679,7 +681,7 @@ void connpool_delete_all(ConnectionPool *cp, PollPool *pp)
     }
 }
 
-void conn_append_buff(Connection* cn, const char* bf, int bc)
+SPROXYDEF void conn_append_buff(Connection* cn, const char* bf, int bc)
 {
     assert(cn->lb.avail >= bc && "too many data");
     Buffer *b = &cn->lb;
@@ -703,7 +705,7 @@ void conn_append_buff(Connection* cn, const char* bf, int bc)
     } while (bc);
 }
 
-int conn_send_buff(Connection *cn, int* ttl)
+SPROXYDEF int conn_send_buff(Connection *cn, int* ttl)
 {
     Buffer* b = &cn->lb;
     int avail;
@@ -734,12 +736,12 @@ int conn_send_buff(Connection *cn, int* ttl)
     return 1;
 }
 
-bool buffer_is_empty(Buffer b)
+SPROXYDEF bool buffer_is_empty(Buffer b)
 {
     return b.avail == CONNECTION_BUFFER_SIZE;
 }
 
-char* shift(int *argc, char*** argv)
+SPROXYDEF char* shift(int *argc, char*** argv)
 {
     if (!argc) return NULL;
     (*argc)--;
@@ -775,14 +777,14 @@ typedef enum {
     PACKET_HANDLER_BYE_RECEIVED
 } PacketHandlerError;
 
-int* queue_push(FdQueue* fdq)
+SPROXYDEF int* queue_push(FdQueue* fdq)
 {
     if (fdq->count == QUEUE_SIZE) return NULL;
 
     return &fdq->fds[fdq->count++];
 }
 
-int queue_pop(FdQueue* fdq)
+SPROXYDEF int queue_pop(FdQueue* fdq)
 {
     if (!fdq->count) return -1;
 
@@ -792,7 +794,7 @@ int queue_pop(FdQueue* fdq)
     return fd;
 }
 
-PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
+SPROXYDEF PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
 {
 #ifdef DEBUG
     printf("Received %s (%d)\n", packet_to_str(p->id), p->id);
@@ -871,7 +873,7 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
     return PACKET_HANDLER_ERR_OK;
 }
 
-void reconnect(struct packetctx* ctx, int addr, int port)
+SPROXYDEF void reconnect(struct packetctx* ctx, int addr, int port)
 {
     printf("Connection losed: reconnecting...\n");
 
