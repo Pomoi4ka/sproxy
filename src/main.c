@@ -341,6 +341,7 @@ int packet_reader_is_avail(PacketReader* pr)
 
 typedef struct {
     bool nodelay;
+    uint16_t maxpacket_sz;
 } Options;
 
 #define FASTDIV8(x) ((x) >> 3LLU)
@@ -518,8 +519,9 @@ void usage(FILE* stream)
     fprintf(stream, "Usage:\n");
     fprintf(stream, "    ./sproxy [{flags}] serverside {port} {proxy address} {proxy port} [{password}]\n");
     fprintf(stream, "    ./sproxy [{flags}] proxyside  {client port} {server port} [{password}]\n");
-    fprintf(stream, "  List of flags:\n"
-            "    --no-nodelay            Disables setting socket option NO_DELAY to all sockets.\n");
+    fprintf(stream, "  List of flags and options:\n"
+            "    --no-nodelay             Disabling setting socket option NO_DELAY to all sockets.\n"
+            "    --max-packet-size <num>  Setting the maximum packet data size for sending.\n");
 }
 
 #define INIT_SOCK_NODELAY (1<<4)
@@ -888,22 +890,34 @@ void reconnect(struct packetctx* ctx, int addr, int port)
 int main(int argc, char** argv)
 {
     char* progname = shift(&argc, &argv);
-    char* mode = shift(&argc, &argv);
- 
+
     Options options = {
         .nodelay = true,
     };
 
-    if (!mode) {
-        usage(stderr);
-        return 1;
+    while (argv[0] && memcmp(argv[0], "--", 2) == 0) {
+        char *arg = shift(&argc, &argv);
+        if (!arg) {
+            usage(stderr);
+            return 1;
+        }
+        if (strcmp(arg, "--no-nodelay") == 0)
+            options.nodelay = false;
+        else if (strcmp(arg, "--max-packet-size") == 0) {
+            arg = shift(&argc, &argv);
+            if (!arg) {
+                fprintf(stderr, "ERROR: argument for option was not provided.\n");
+            }
+            int opt = atoi(arg);
+            if (opt <= 0 || opt > (int) sizeof(((ProtoCWritePacket*)0)->bytes)) {
+                fprintf(stderr, "ERROR: incorrect max packet size, the value should be between 0 and %ld.\n", sizeof(((ProtoCWritePacket*)0)->bytes) + 1);
+                exit(1);
+            }
+            options.maxpacket_sz = opt;
+        }
     }
 
-    if (strlen(mode) >= 2 && strcmp(mode, "--no-nodelay") == 0) {
-        options.nodelay = false;
-        mode = shift(&argc, &argv);
-    }
-
+    char* mode = shift(&argc, &argv);
     if (!mode) {
         usage(stderr);
         return 1;
@@ -1007,7 +1021,7 @@ login:
                     } else {
                         Connection *c = connpool_get_conn_by_cid(&cp, cid);
                         char data[sizeof(((ProtoCWritePacket*)0)->bytes)];
-                        int inb = MIN((int) sizeof(data), c->rb_avail);
+                        int inb = MIN(options.maxpacket_sz, c->rb_avail);
                         int nb = recv(currentpoll->fd, data, inb, 0);
                         if (nb <= 0 || (c->closed && buffer_is_empty(c->lb))) {
                             send_packet(psock, PACKET_CCLOSE, cid);
@@ -1159,7 +1173,7 @@ init_bind_err:
                             Connection *c = connpool_get_conn_by_cid(&cp, cid);
 
                             char data[sizeof(((ProtoCWritePacket*)0)->bytes)];
-                            int inb = MIN((int) sizeof(data), c->rb_avail);
+                            int inb = MIN(options.maxpacket_sz, c->rb_avail);
                             int nb = recv(currentpoll->fd, data, inb, 0);
 
                             currentpoll->revents = 0;
