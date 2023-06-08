@@ -899,6 +899,7 @@ int main(int argc, char** argv)
 
     Options options = {
         .nodelay = true,
+        .maxpacket_sz = sizeof(((ProtoCWritePacket*)0)->bytes)
     };
 
     while (argv[0] && memcmp(argv[0], "--", 2) == 0) {
@@ -1056,7 +1057,7 @@ login:
                     if (c->connecting) {
                         c->connecting = false;
                         send_packet(psock, PACKET_ESTABNEWC, cid, c->lb.avail);
-                        currentpoll->events |= POLLIN;
+                        currentpoll->events = POLLIN;
                         continue;
                     }
                     int ttl = 0;
