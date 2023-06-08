@@ -49,8 +49,12 @@
 #endif //LOCALSERVERADDR
 
 #ifndef _WIN32
+#   define SPROXY_RECV(fd, buf, n) read(fd, buf, n)
+#   define SPROXY_SEND(fd, buf, n) write(fd, buf, n)
 #   define closesocket close
 #else
+#   define SPROXY_RECV(fd, buf, n) recv(fd, buf, n, 0)
+#   define SPROXY_SEND(fd, buf, n) send(fd, buf, n, 0)
 #   define sleep Sleep
 #   define poll WSAPoll
 typedef int socklen_t;
@@ -279,7 +283,7 @@ SPROXYDEF int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket*
 
     while (true) {
         if (!pr->avail) {
-            int result = recv(sock, pr->buffer + pr->buffer_size, sizeof(pr->buffer) - pr->buffer_size, 0);
+            int result = SPROXY_RECV(sock, pr->buffer + pr->buffer_size, sizeof(pr->buffer) - pr->buffer_size);
 
             if (result <= 0) return 1;
 
@@ -663,7 +667,7 @@ SPROXYDEF void send_packet(int sock, int id, ...)
 
     va_end(va);
     packet.id = id;
-    send(sock, (const char*)&packet, get_packet_size(&packet), 0);
+    SPROXY_SEND(sock, (const char*)&packet, get_packet_size(&packet));
 
 #ifdef DEBUG
     printf("Sended %s (%d)\n", packet_to_str(packet.id), packet.id);
@@ -716,7 +720,7 @@ SPROXYDEF int conn_send_buff(Connection *cn, int* ttl)
         else avail = offa;
 
         if (!avail) break;
-        int n = send(cn->fd, &b->buff[b->off_write], avail, 0);
+        int n = SPROXY_SEND(cn->fd, &b->buff[b->off_write], avail);
 
         if (n < 0) {
 #ifdef _WIN32
@@ -1026,7 +1030,7 @@ login:
                         Connection *c = connpool_get_conn_by_cid(&cp, cid);
                         char data[sizeof(((ProtoCWritePacket*)0)->bytes)];
                         int inb = MIN(options.maxpacket_sz, c->rb_avail);
-                        int nb = recv(currentpoll->fd, data, inb, 0);
+                        int nb = SPROXY_RECV(currentpoll->fd, data, inb);
                         if (nb <= 0 || (c->closed && buffer_is_empty(c->lb))) {
                             send_packet(psock, PACKET_CCLOSE, cid);
                             connpool_delete_cn(&cp, cid);
@@ -1180,7 +1184,7 @@ init_bind_err:
 
                             char data[sizeof(((ProtoCWritePacket*)0)->bytes)];
                             int inb = MIN(options.maxpacket_sz, c->rb_avail);
-                            int nb = recv(currentpoll->fd, data, inb, 0);
+                            int nb = SPROXY_RECV(currentpoll->fd, data, inb);
 
                             currentpoll->revents = 0;
                             if (nb <= 0) {
