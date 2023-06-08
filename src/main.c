@@ -302,10 +302,16 @@ int packet_reader_read_packet(int sock, PacketReader* pr, ProtoPacket* pp)
                         0);
         else {
             size_t psz = get_packet_size(pp);
-            assert(psz != INT64_MAX && "unknown packet");
+            if (psz == INT64_MAX) {
+                struct sockaddr_in pn;
+                socklen_t pnl = sizeof(pn);
+                getpeername(sock, (struct sockaddr*)&pn, &pnl);
+                fprintf(stderr, "%s received unknown packet with id %d, connection halted.\n",
+                        inet_ntoa(pn.sin_addr), pp->id);
+                return 1;
+            }
             expected = psz - packet_off;
         }
-        assert(expected >= 0);
         memcpyupto(((char*)pp) + packet_off,
                 pr->buffer + pr->data_off,
                 expected,
@@ -332,6 +338,10 @@ int packet_reader_is_avail(PacketReader* pr)
 {
     return !!pr->avail;
 }
+
+typedef struct {
+    bool nodelay;
+} Options;
 
 #define FASTDIV8(x) ((x) >> 3LLU)
 #define FASTMUL64(x) ((x) << 6LLU)
@@ -506,19 +516,24 @@ void connpool_append_pollpool(ConnectionPool *cp, PollPool* pp, int fls)
 void usage(FILE* stream)
 {
     fprintf(stream, "Usage:\n");
-    fprintf(stream, "    ./sproxy serverside {port} {proxy address} {proxy port} [{password}]\n");
-    fprintf(stream, "    ./sproxy proxyside  {client port} {server port} [{password}]\n");
+    fprintf(stream, "    ./sproxy [{flags}] serverside {port} {proxy address} {proxy port} [{password}]\n");
+    fprintf(stream, "    ./sproxy [{flags}] proxyside  {client port} {server port} [{password}]\n");
+    fprintf(stream, "  List of flags:\n"
+            "    --no-nodelay            Disables setting socket option NO_DELAY to all sockets.\n");
 }
+
+#define INIT_SOCK_NODELAY (1<<4)
+#define INIT_SOCK_MODE(x) ((x) & ((1<<4) - 1))
 
 enum {
     INIT_SOCK_CONNECT,
     INIT_SOCK_ACONNECT,
-    INIT_SOCK_BIND
+    INIT_SOCK_BIND,
 };
 
 int init_sock(int s, uint32_t addr, uint16_t port, int mode)
 {
-    int opt = 1;
+    int opt = !!(mode & INIT_SOCK_NODELAY);
 
 #ifndef SOL_TCP
     setsockopt(s, IPPROTO_TCP, TCP_NODELAY, (const char*)&opt, sizeof(opt));
@@ -526,7 +541,8 @@ int init_sock(int s, uint32_t addr, uint16_t port, int mode)
     setsockopt(s, SOL_TCP, TCP_NODELAY, &opt, sizeof(opt));
 #endif
 
-    if (mode == INIT_SOCK_BIND) {
+    opt = 1;
+    if (INIT_SOCK_MODE(mode) == INIT_SOCK_BIND) {
 #ifndef _WIN32
         setsockopt(s, SOL_SOCKET, SO_REUSEPORT, &opt, sizeof(opt));
         setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
@@ -554,7 +570,7 @@ int init_sock(int s, uint32_t addr, uint16_t port, int mode)
             .sin_port = htons(port),
             .sin_family = AF_INET
         };
-        if (mode == INIT_SOCK_ACONNECT) {
+        if (INIT_SOCK_MODE(mode) == INIT_SOCK_ACONNECT) {
 #ifdef _WIN32
             int opt = 1;
             ioctlsocket(s, FIONBIO, &opt);
@@ -562,8 +578,14 @@ int init_sock(int s, uint32_t addr, uint16_t port, int mode)
             fcntl(s, F_SETFL, O_NONBLOCK);
 #endif
         }
-        if (connect(s, (struct sockaddr*)&sain, sizeof(sain)) < 0)
+        if (connect(s, (struct sockaddr*)&sain, sizeof(sain)) < 0) {
+#ifdef _WIN32
+            int wsae = WSAGetLastError();
+            return wsae == WSAEWOULDBLOCK ? 0 : -wsae;
+#else
             return errno == EINPROGRESS ? 0 : -errno;
+#endif
+        }
     }
 
     return 0;
@@ -629,6 +651,9 @@ void send_packet(int sock, int id, ...)
         break;
     case PACKET_GREETING:
     case PACKET_BYE:
+        break;
+    default:
+        assert(false && "unknown packet");
         break;
     }
 
@@ -738,6 +763,7 @@ struct packetctx {
     ConnType typ;
     FdQueue* fdq;
     struct pollfd* clisock_pfd;
+    Options* opts;
 };
 
 typedef enum {
@@ -777,7 +803,8 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
             if (ctx->typ == CONNTYPE_LOCALSERVER) {
                 int sock = socket(AF_INET, SOCK_STREAM, 0);
 
-                if (init_sock(sock, LOCALSERVERADDR, ctx->localserverport, INIT_SOCK_ACONNECT) < 0) {
+                if (init_sock(sock, LOCALSERVERADDR, ctx->localserverport,
+                            INIT_SOCK_ACONNECT|(ctx->opts->nodelay ? INIT_SOCK_NODELAY : 0)) < 0) {
                     closesocket(sock);
                     send_packet(ctx->sock, PACKET_ESTABNEWC, UINT32_MAX);
                     return PACKET_HANDLER_ERR_COULDNT_CONNECT_TO_LOCAL_SERVER;
@@ -842,15 +869,17 @@ PacketHandlerError packet_handler(const ProtoPacket* p, struct packetctx *ctx)
     return PACKET_HANDLER_ERR_OK;
 }
 
-void reconnect(int* sock, int addr, int port)
+void reconnect(struct packetctx* ctx, int addr, int port)
 {
     printf("Connection losed: reconnecting...\n");
 
-    closesocket(*sock);
-    *sock = socket(AF_INET, SOCK_STREAM, 0);
+    closesocket(ctx->sock);
+    ctx->sock = socket(AF_INET, SOCK_STREAM, 0);
 
     while (true) {
-        if (init_sock(*sock, addr, port, INIT_SOCK_CONNECT) == 0) break;
+        if (init_sock(ctx->sock, addr,
+                    port, INIT_SOCK_CONNECT|(ctx->opts->nodelay
+                        ? INIT_SOCK_NODELAY : 0)) == 0) break;
 
         sleep(10);
     }
@@ -859,8 +888,22 @@ void reconnect(int* sock, int addr, int port)
 int main(int argc, char** argv)
 {
     char* progname = shift(&argc, &argv);
-
     char* mode = shift(&argc, &argv);
+ 
+    Options options = {
+        .nodelay = true,
+    };
+
+    if (!mode) {
+        usage(stderr);
+        return 1;
+    }
+
+    if (strlen(mode) >= 2 && strcmp(mode, "--no-nodelay") == 0) {
+        options.nodelay = false;
+        mode = shift(&argc, &argv);
+    }
+
     if (!mode) {
         usage(stderr);
         return 1;
@@ -896,7 +939,7 @@ int main(int argc, char** argv)
 
         int psock = socket(AF_INET, SOCK_STREAM, 0);
 
-        if (init_sock(psock, caddr, pport, INIT_SOCK_CONNECT) < 0) {
+        if (init_sock(psock, caddr, pport, INIT_SOCK_CONNECT|(options.nodelay ? INIT_SOCK_NODELAY : 0)) < 0) {
             fprintf(stderr, "%s: ERR: could not connect: %s\n",
                     progname, strerror(errno));
             return 1;
@@ -928,7 +971,8 @@ login:
             .localserverport = lsport,
             .pp = &pp,
             .cp = &cp,
-            .typ = CONNTYPE_LOCALSERVER
+            .typ = CONNTYPE_LOCALSERVER,
+            .opts = &options
         };
 
         while (pctx.handle_conns) {
@@ -942,7 +986,7 @@ login:
                     do {
                         if (packet_reader_read_packet(psock, &pr, &packet)) {
                             connpool_delete_all(&cp, &pp);
-                            reconnect(&psock, caddr, pport);
+                            reconnect(&pctx, caddr, pport);
                             goto login;
                         }
                         int phe = packet_handler(&packet, &pctx);
@@ -1006,7 +1050,7 @@ login:
                 } else if (currentpoll->revents) {
                     if (currentpoll->fd == psock) {
                         connpool_delete_all(&cp, &pp);
-                        reconnect(&psock, caddr, pport);
+                        reconnect(&pctx, caddr, pport);
                         goto login;
                     }
                     uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
@@ -1073,7 +1117,8 @@ init_bind_err:
                 .typ = CONNTYPE_PROXY,
                 .fdq = &queue,
                 .clisock_pfd = clisock_pfd,
-                .handle_conns = true
+                .handle_conns = true,
+                .opts = &options
             };
 
             while (pctx.handle_conns) {
