@@ -1010,6 +1010,8 @@ login:
                             break;
                         }
                         i++;
+                        if (packet.id == PACKET_CWRITE)
+                            break;
                     } while (packet_reader_is_avail(&pr) && i < PACKET_OVERFEED_THRESHOLD);
                     continue;
                 }
@@ -1162,6 +1164,8 @@ init_bind_err:
                                     || phe == PACKET_HANDLER_ERR_INCORRECT_PACKET_ID)
                                 break;
                             i++;
+                            if (packet.id == PACKET_CWRITE)
+                                break;
                         } while (packet_reader_is_avail(&pr) && i < PACKET_OVERFEED_THRESHOLD);
                     }
                     if (currentpoll->revents & POLLIN) {
