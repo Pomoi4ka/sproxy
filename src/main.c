@@ -5,6 +5,7 @@
 #include <stdint.h>
 #include <stdarg.h>
 #include <assert.h>
+#include <inttypes.h>
 
 #ifdef _WIN32
 #   include <winsock2.h>
@@ -917,7 +918,7 @@ int main(int argc, char** argv)
             }
             int opt = atoi(arg);
             if (opt <= 0 || opt > (int) sizeof(((ProtoCWritePacket*)0)->bytes)) {
-                fprintf(stderr, "ERROR: incorrect max packet size, the value should be between 0 and %ld.\n", sizeof(((ProtoCWritePacket*)0)->bytes) + 1);
+                fprintf(stderr, "ERROR: incorrect max packet size, the value should be between 0 and " PRIu64 ".\n", sizeof(((ProtoCWritePacket*)0)->bytes) + 1);
                 exit(1);
             }
             options.maxpacket_sz = opt;
