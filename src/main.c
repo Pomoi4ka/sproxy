@@ -31,7 +31,6 @@
 #define PACKET_REAEDER_BUFFER_SIZE (64<<10)
 #define CONNECTION_BUFFER_SIZE (2<<20) // 2 MiBs is enough for everyone
 #define REMOTE_CONNECTION_BUFFER_THRESHOLD 4096
-#define PACKET_OVERFEED_THRESHOLD 500
 
 #ifdef _WIN32
 #   define PACKED(x) __pragma(pack(push, 1)) x __pragma(pack(pop))
@@ -918,7 +917,7 @@ int main(int argc, char** argv)
             }
             int opt = atoi(arg);
             if (opt <= 0 || opt > (int) sizeof(((ProtoCWritePacket*)0)->bytes)) {
-                fprintf(stderr, "ERROR: incorrect max packet size, the value should be between 0 and " PRIu64 ".\n", sizeof(((ProtoCWritePacket*)0)->bytes) + 1);
+                fprintf(stderr, "ERROR: incorrect max packet size, the value should be between 0 and %" PRIu64 ".\n", sizeof(((ProtoCWritePacket*)0)->bytes) + 1);
                 exit(1);
             }
             options.maxpacket_sz = opt;
@@ -998,13 +997,13 @@ login:
         };
 
         while (pctx.handle_conns) {
-            poll(pp.pfds, pp.count, -1);
+            if (!packet_reader_is_avail(&pr))
+                poll(pp.pfds, pp.count, -1);
 
             for (size_t i = 0; i < pp.count; ++i) {
                 struct pollfd *currentpoll = &pp.pfds[i];
-                if (currentpoll->fd == psock && (currentpoll->revents & POLLIN)) {
+                if (currentpoll->fd == psock && ((currentpoll->revents & POLLIN) || packet_reader_is_avail(&pr))) {
                     currentpoll->revents = 0;
-                    int i = 0;
                     do {
                         if (packet_reader_read_packet(psock, &pr, &packet)) {
                             connpool_delete_all(&cp, &pp);
@@ -1017,10 +1016,7 @@ login:
                             pctx.handle_conns = false;
                             break;
                         }
-                        i++;
-                        if (packet.id == PACKET_CWRITE)
-                            break;
-                    } while (packet_reader_is_avail(&pr) && i < PACKET_OVERFEED_THRESHOLD);
+                    } while (packet_reader_is_avail(&pr) && packet.id != PACKET_CWRITE);
                     continue;
                 }
                 if (currentpoll->revents & POLLIN) {
@@ -1063,7 +1059,7 @@ login:
                     }
                     int ttl = 0;
                     int n = conn_send_buff(c, &ttl);
-                    if (n < 0 || (c->closed && (c->lb.avail == CONNECTION_BUFFER_SIZE))) {
+                    if (n < 0 || (c->closed && buffer_is_empty(c->lb))) {
                         connpool_delete_cn(&cp, cid);
                         send_packet(psock, PACKET_CCLOSE, cid);
                         pollpool_delete_fd(&pp, currentpoll->fd);
@@ -1146,7 +1142,8 @@ init_bind_err:
             };
 
             while (pctx.handle_conns) {
-                poll(pp.pfds, pp.count, -1);
+                if (!packet_reader_is_avail(&pr))
+                    poll(pp.pfds, pp.count, -1);
 
                 for (size_t i = 0; i < pp.count; ++i) {
                     struct pollfd *currentpoll = &pp.pfds[i];
@@ -1159,9 +1156,8 @@ init_bind_err:
                         } else currentpoll->events = 0;
                         continue;
                     }
-                    if (currentpoll->fd == essock && (currentpoll->revents & POLLIN)) {
+                    if (currentpoll->fd == essock && ((currentpoll->revents & POLLIN) || packet_reader_is_avail(&pr))) {
                         currentpoll->revents = 0;
-                        int i = 0;
                         do {
                             if (packet_reader_read_packet(essock, &pr, &packet)) {
                                 pctx.handle_conns = false;
@@ -1171,10 +1167,7 @@ init_bind_err:
                             if (phe == PACKET_HANDLER_BYE_RECEIVED
                                     || phe == PACKET_HANDLER_ERR_INCORRECT_PACKET_ID)
                                 break;
-                            i++;
-                            if (packet.id == PACKET_CWRITE)
-                                break;
-                        } while (packet_reader_is_avail(&pr) && i < PACKET_OVERFEED_THRESHOLD);
+                        } while (packet_reader_is_avail(&pr) && packet.id != PACKET_CWRITE);
                     }
                     if (currentpoll->revents & POLLIN) {
                         uint32_t cid = connpool_get_cid_by_fd(&cp, currentpoll->fd);
@@ -1213,7 +1206,7 @@ init_bind_err:
                         Connection* c = connpool_get_conn_by_cid(&cp, cid);
                         int ttl = 0;
                         int n = conn_send_buff(c, &ttl);
-                        if (n < 0 || (c->closed && (c->lb.avail == CONNECTION_BUFFER_SIZE))) {
+                        if (n < 0 || (c->closed && buffer_is_empty(c->lb))) {
                             connpool_delete_cn(&cp, cid);
                             send_packet(essock, PACKET_CCLOSE, cid);
                             pollpool_delete_fd(&pp, currentpoll->fd);
