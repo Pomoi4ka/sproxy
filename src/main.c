@@ -29,7 +29,7 @@
 
 #define PASSWD_LEN 9
 #define PACKET_REAEDER_BUFFER_SIZE (64<<10)
-#define CONNECTION_BUFFER_SIZE (2<<20) // 2 MiBs is enough for everyone
+#define DEFAULT_CONNECTION_BUFFER_SIZE (2<<20) // 2 MiBs is enough for everyone
 #define REMOTE_CONNECTION_BUFFER_THRESHOLD 4096
 
 #ifdef _WIN32
@@ -146,9 +146,10 @@ SPROXYDEF size_t get_packet_size(ProtoPacket* packet)
 }
 
 typedef struct {
-    int off_write;
-    int off_read;
-    int avail;
+    uint32_t off_write;
+    uint32_t off_read;
+    uint32_t avail;
+    uint32_t size;
     char* buff;
 } Buffer;
 
@@ -348,6 +349,7 @@ SPROXYDEF int packet_reader_is_avail(PacketReader* pr)
 typedef struct {
     bool nodelay;
     uint16_t maxpacket_sz;
+    uint32_t buffsz;
 } Options;
 
 #define FASTDIV8(x) ((x) >> 3LLU)
@@ -355,7 +357,7 @@ typedef struct {
 #define FASTDIV64(x) ((x) >> 6LLU)
 #define FASTMOD64(x) ((x) & 63LLU)
 
-SPROXYDEF uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async, int rbuffsz)
+SPROXYDEF uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, bool async, uint32_t rbuffsz, uint32_t lbuffsz)
 {
     if (!cp) return -1;
 
@@ -378,7 +380,7 @@ SPROXYDEF uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, boo
         memset(&((char*)cp->bitmap)[FASTDIV8(cp->capacity - 128)], 0, FASTDIV8(128));
     }
 
-    char* buff = (char*) malloc(CONNECTION_BUFFER_SIZE);
+    char* buff = (char*) malloc(lbuffsz);
     if (!buff) {
         fprintf(stderr, "ERROR: cannot allocate memory for the connection buffer, connection refused.\n");
         return UINT32_MAX;
@@ -415,7 +417,8 @@ SPROXYDEF uint32_t connpool_new_cn(ConnectionPool *cp, PollPool* pp, int fd, boo
         .lb = (Buffer) {
             .off_write = 0,
             .off_read = 0,
-            .avail = CONNECTION_BUFFER_SIZE,
+            .avail = lbuffsz,
+            .size = lbuffsz,
             .buff = buff,
         },
     };
@@ -468,7 +471,7 @@ SPROXYDEF int connpool_delete_cn(ConnectionPool *cp, uint32_t cid)
     return fd;
 }
 
-SPROXYDEF void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid, uint32_t rbuffavail)
+SPROXYDEF void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32_t cid, uint32_t rbuffavail, uint32_t lbuffsz)
 {
     Connection* c;
     if ((c = connpool_get_conn_by_cid(cp, cid))) {
@@ -503,8 +506,9 @@ SPROXYDEF void connpool_new_cn2(ConnectionPool* cp, PollPool* pp, int fd, uint32
         .lb = (Buffer) {
             .off_write = 0,
             .off_read = 0,
-            .avail = CONNECTION_BUFFER_SIZE,
-            .buff = (char*) malloc(CONNECTION_BUFFER_SIZE),
+            .avail = lbuffsz,
+            .size = lbuffsz,
+            .buff = (char*) malloc(lbuffsz),
         }
     };
     cp->count++;
@@ -527,7 +531,8 @@ SPROXYDEF void usage(FILE* stream)
     fprintf(stream, "    ./sproxy [{flags}] proxyside  {client port} {server port} [{password}]\n");
     fprintf(stream, "  List of flags and options:\n"
             "    --no-nodelay             Disabling setting socket option NO_DELAY to all sockets.\n"
-            "    --max-packet-size <num>  Setting the maximum packet data size for sending.\n");
+            "    --max-packet-size <num>  Setting the maximum packet data size for sending.\n"
+            "    --buffer-size <bytes>    Specifies the size of local buffer. The value should be up to 4GiBs\n");
 }
 
 #define INIT_SOCK_NODELAY (1<<4)
@@ -685,24 +690,23 @@ SPROXYDEF void connpool_delete_all(ConnectionPool *cp, PollPool *pp)
     }
 }
 
-SPROXYDEF void conn_append_buff(Connection* cn, const char* bf, int bc)
+SPROXYDEF void conn_append_buff(Connection* cn, const char* bf, uint32_t bc)
 {
     assert(cn->lb.avail >= bc && "too many data");
     Buffer *b = &cn->lb;
 
-    int avail = 0, ttl = 0;
+    uint32_t avail = 0, ttl = 0;
 
     do {
-        int offa = b->off_write - b->off_read;
-        if (offa <= 0 && b->avail)
-            avail = CONNECTION_BUFFER_SIZE - b->off_read;
-        else avail = offa;
+        if (b->off_write <= b->off_read && b->avail)
+            avail = b->size - b->off_read;
+        else avail = b->off_write - b->off_read;
 
-        int n;
+        uint32_t n;
         memcpyupto(&b->buff[b->off_read], &bf[ttl], bc, avail, n);
         b->avail -= n;
         b->off_read += n;
-        if (b->off_read >= CONNECTION_BUFFER_SIZE)
+        if (b->off_read >= b->size)
             b->off_read = 0;
         bc -= n;
         ttl += n;
@@ -714,10 +718,9 @@ SPROXYDEF int conn_send_buff(Connection *cn, int* ttl)
     Buffer* b = &cn->lb;
     int avail;
     while (true) {
-        int offa = b->off_read - b->off_write;
-        if (offa < 0 || !b->avail)
-            avail = CONNECTION_BUFFER_SIZE - b->off_write;
-        else avail = offa;
+        if (b->off_read < b->off_write || !b->avail)
+            avail = b->size - b->off_write;
+        else avail = b->off_read - b->off_write;
 
         if (!avail) break;
         int n = SPROXY_SEND(cn->fd, &b->buff[b->off_write], avail);
@@ -732,7 +735,7 @@ SPROXYDEF int conn_send_buff(Connection *cn, int* ttl)
         }
         b->avail += n;
         b->off_write += n;
-        if (b->off_write >= CONNECTION_BUFFER_SIZE)
+        if (b->off_write >= b->size)
             b->off_write = 0;
         *ttl += n;
     }
@@ -742,7 +745,7 @@ SPROXYDEF int conn_send_buff(Connection *cn, int* ttl)
 
 SPROXYDEF bool buffer_is_empty(Buffer b)
 {
-    return b.avail == CONNECTION_BUFFER_SIZE;
+    return b.avail == b.size;
 }
 
 SPROXYDEF char* shift(int *argc, char*** argv)
@@ -818,7 +821,7 @@ SPROXYDEF PacketHandlerError packet_handler(const ProtoPacket* p, struct packetc
                     return PACKET_HANDLER_ERR_COULDNT_CONNECT_TO_LOCAL_SERVER;
                     break;
                 }
-                connpool_new_cn(ctx->cp, ctx->pp, sock, true, p->as_estabnewc.buffdata);
+                connpool_new_cn(ctx->cp, ctx->pp, sock, true, p->as_estabnewc.buffdata, ctx->opts->buffsz);
             } else if (ctx->typ == CONNTYPE_PROXY) {
                 int fd = queue_pop(ctx->fdq);
                 ctx->clisock_pfd->events = POLLIN;
@@ -826,7 +829,7 @@ SPROXYDEF PacketHandlerError packet_handler(const ProtoPacket* p, struct packetc
                     closesocket(fd);
                     break;
                 }
-                connpool_new_cn2(ctx->cp, ctx->pp, fd, p->as_estabnewc.cid, p->as_estabnewc.buffdata);
+                connpool_new_cn2(ctx->cp, ctx->pp, fd, p->as_estabnewc.cid, p->as_estabnewc.buffdata, ctx->opts->buffsz);
                 send_packet(ctx->sock, PACKET_ASSOC, p->as_estabnewc.cid);
             } else assert(false && "unreachable");
             break;
@@ -899,7 +902,8 @@ int main(int argc, char** argv)
 
     Options options = {
         .nodelay = true,
-        .maxpacket_sz = sizeof(((ProtoCWritePacket*)0)->bytes)
+        .maxpacket_sz = sizeof(((ProtoCWritePacket*)0)->bytes),
+        .buffsz = DEFAULT_CONNECTION_BUFFER_SIZE
     };
 
     while (argv[0] && memcmp(argv[0], "--", 2) == 0) {
@@ -913,7 +917,9 @@ int main(int argc, char** argv)
         else if (strcmp(arg, "--max-packet-size") == 0) {
             arg = shift(&argc, &argv);
             if (!arg) {
+novalopt:
                 fprintf(stderr, "ERROR: argument for option was not provided.\n");
+                exit(1);
             }
             int opt = atoi(arg);
             if (opt <= 0 || opt > (int) sizeof(((ProtoCWritePacket*)0)->bytes)) {
@@ -921,6 +927,19 @@ int main(int argc, char** argv)
                 exit(1);
             }
             options.maxpacket_sz = opt;
+        } else if (strcmp(arg, "--buffer-size") == 0) {
+            arg = shift(&argc, &argv);
+            if (!arg) goto novalopt;
+
+            int64_t opt = atoll(arg);
+            if (opt <= 0 || opt > UINT32_MAX) {
+                fprintf(stderr, "ERROR: incorrect the buffer size value.\n");
+                exit(1);
+            }
+            options.buffsz = opt;
+        } else {
+            fprintf(stderr, "ERROR: unknown flag `%s`\n", arg);
+            exit(1);
         }
     }
 
@@ -1152,7 +1171,7 @@ init_bind_err:
                         int* fd = queue_push(&queue);
                         if (fd) {
                             *fd = accept(clisock, NULL, NULL);
-                            send_packet(essock, PACKET_ESTABNEWC, 0, CONNECTION_BUFFER_SIZE);
+                            send_packet(essock, PACKET_ESTABNEWC, 0, options.buffsz);
                         } else currentpoll->events = 0;
                         continue;
                     }
