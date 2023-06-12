@@ -1248,6 +1248,10 @@ init_bind_err:
 
             connpool_delete_all(&cp, &pp);
 
+            for (int fd = queue_pop(&queue); fd != -1; fd = queue_pop(&queue)) {
+                close(fd);
+            }
+
             free(pp.pfds);
             free(cp.cs);
             free(cp.bitmap);
